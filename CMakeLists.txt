@@ -325,6 +325,13 @@ avnd_addon_object(
     OnnxModels/DepthAnything2.hpp
     OnnxModels/DepthAnything2.cpp)
 
+# The generic model nodes (image / video / audio / sequence / geometry processors,
+# audio analyzer, image generator, text token) are score processes registered with
+# score's avnd_score_plugin_add, not avnd_addon_object, so they have no standalone
+# back-end. That command only exists inside a score build: calling it
+# unconditionally broke the configure of every standalone back-end
+# (Max/TouchDesigner/Pd/Python/Godot: Unknown CMake command "avnd_score_plugin_add").
+if(COMMAND avnd_score_plugin_add)
 avnd_score_plugin_add(
   BASE_TARGET
     score_addon_onnx_models
@@ -436,6 +443,7 @@ avnd_score_plugin_add(
   NAMESPACE
     OnnxModels
 )
+endif()
 
 avnd_addon_object(
   BASE score_addon_onnx_models
@@ -443,8 +451,6 @@ avnd_addon_object(
   CLASS Regressor
   NAMESPACE RapidlibModels
   BACKENDS ${ONNX_DATA_BACKENDS}
-  BASE_TARGET
-    score_addon_onnx_models
   SOURCES
     RapidlibModels/Regressor.hpp
     RapidlibModels/Regressor.cpp)
