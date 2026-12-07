@@ -806,6 +806,11 @@ void PoseDetector::finalizeSingle(PoseWorkflow wf)
 {
   if(!outputs.detection.value)
     return;
+  // Crop feedback has already saved the ordinary native One Euro estimate.
+  auto& points = outputs.detection.value->keypoints;
+  m_display_smoothing.update(points, m_arrival_seconds,
+                             inputs.smoothing.value ? inputs.smoothing_amount.value : 0.f);
+  if(!m_display_smoothing.points.empty()) points = m_display_smoothing.points;
   // Body mesh from the smoothed parameters, before the remap (Mesh Keypoints
   // rewrites the native MHR70 joints, which the remap then carries).
   evaluateSingleMesh(*outputs.detection.value);

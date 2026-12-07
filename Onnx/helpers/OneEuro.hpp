@@ -109,6 +109,44 @@ inline float wrapPi(float a) noexcept
 }
 }
 
+// Optional presentation filter ABOVE the original One Euro range. Keeps the
+// tracking estimate separate; copies confidence verbatim. No state allocation at <=1.
+template <typename Point>
+struct ExtraJointSmoothing
+{
+  std::vector<Point> points;
+  double previous{};
+
+  void update(const std::vector<Point>& input, double time, float amount)
+  {
+    if(!(amount > 1.f) || input.empty())
+    {
+      points.clear();
+      return;
+    }
+    const double dt = time - previous;
+    previous = time;
+    if(points.size() != input.size() || dt <= 0. || dt > .25)
+    {
+      points = input;
+      return;
+    }
+    // 25 ms of extra half-life per unit: 100 ms at 5, independent of fps.
+    const float alpha = -std::expm1(-0.6931471805599453 * dt / (.025 * (std::min(amount,5.f)-1.f)));
+    const auto blend = [alpha](float old, float v) {
+      return detail::finiteValue(old) && detail::finiteValue(v) ? std::lerp(old,v,alpha) : v;
+    };
+    for(std::size_t i=0; i<input.size(); ++i)
+    {
+      auto next = input[i];
+      next.x = blend(points[i].x,next.x);
+      next.y = blend(points[i].y,next.y);
+      next.z = blend(points[i].z,next.z);
+      points[i] = next;
+    }
+  }
+};
+
 // Confidence is a property of the measurement, not of the filtered output.
 // Attenuate the innovation BEFORE computing velocity: an occluded joint at
 // the opposite crop edge must not open the adaptive cutoff or move its state.

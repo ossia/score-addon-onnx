@@ -2327,3 +2327,50 @@ TEST_CASE("Temporal estimators agree with known irregular-time solutions", "[onn
   }
   CHECK(std::abs(polynomial(a,.008,.035).x - .4) < 1e-12);
 }
+
+TEST_CASE("Heavy presentation smoothing is time-based and leaves feedback alone", "[onnx][pose][smoothing]")
+{
+  using P = OnnxModels::PoseKeypoint;
+  std::vector<P> input{{0,0,0,1}};
+  for(auto fps : {30,120})
+  {
+    Onnx::ExtraJointSmoothing<P> filter;
+    input[0].x = 0.f;
+    filter.update(input,0.,1.f);
+    CHECK(filter.points.empty());
+    filter.update(input,0.,5.f);
+    input[0] = {1,0,0,.75f};
+    for(int i=1;i<=fps/10;++i) filter.update(input,double(i)/fps,5.f);
+    REQUIRE(filter.points.size()==1);
+    CHECK(std::abs(filter.points[0].x-.5f)<1e-6f); // 100 ms at either rate
+    CHECK(filter.points[0].confidence==.75f);
+    CHECK(input[0].x==1.f);
+    filter.update(input,1.,5.f); // do not drag the previous subject through a gap
+    CHECK(filter.points[0].x==1.f);
+    filter.update(input,1.01,.5f);
+    CHECK(filter.points.empty());
+  }
+  const auto full=OnnxModels::smoothing3D(1.f), heavy=OnnxModels::smoothing3D(5.f);
+  CHECK(heavy.world_min_cutoff==full.world_min_cutoff/16.f);
+  CHECK(heavy.world_beta==full.world_beta/16.f);
+  for(auto method : {Onnx::Temporal::Method::KalmanRTS, Onnx::Temporal::Method::RobustPolynomial})
+  {
+    double previous=1.;
+    for(double amount : {1.,3.,5.})
+    {
+      Onnx::Temporal::History<P> h;
+      std::vector<float> out;
+      double energy=0.;
+      for(int i=0;i<240;++i)
+      {
+        input[0].x=.5f + (i%2 ? .01f : -.01f);
+        h.begin(i/120.,method,640,480,false);
+        h.add(-1,input,{});
+        CHECK(h.emit(0.,amount,out)==i/120.);
+        if(i>10) energy+=std::pow(out[3]-.5f,2);
+      }
+      CHECK(energy<previous);
+      previous=energy;
+    }
+  }
+}
