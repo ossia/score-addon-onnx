@@ -240,8 +240,9 @@ struct Smoothing3D
 inline Smoothing3D smoothing3D(float amount, float params_beta = 0.f) noexcept
 {
   const float amt = std::clamp(amount, 0.f, 1.f);
-  const float mc = std::pow(0.02f / 5.0f, amt - 0.5f); // 1 at amt = 0.5
-  const float b = (1.0f + 4.0f * amt) / 3.0f;          // 1 at amt = 0.5
+  const float gain = amount > 1.f ? std::exp2(1.f - std::min(amount, 5.f)) : 1.f;
+  const float mc = gain * std::pow(0.02f / 5.0f, amt - 0.5f); // 1 at amt = 0.5
+  const float b = gain * ((1.0f + 4.0f * amt) / 3.0f);          // 1 at amt = 0.5
   return {1.0f * mc, 4.0f * b, 0.6f * mc, 2.0f * b, 1.0f * mc, params_beta * b};
 }
 

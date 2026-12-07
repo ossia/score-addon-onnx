@@ -532,7 +532,8 @@ void PoseDetector::operator()()
   // Treat each changed texture as fresh. Timestamp its arrival before inference;
   // neither a nominal camera fps nor image content is a frame clock.
   double time = 0.;
-  if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
+  if(inputs.temporal_method.value != Onnx::Temporal::Method::Off
+     || (inputs.smoothing.value && inputs.smoothing_amount.value > 1.f))
   {
     using Clock = std::chrono::steady_clock;
     static const auto origin = Clock::now();
@@ -547,6 +548,7 @@ try
   outputs.temporal_geometry.value.clear();
   outputs.temporal_age.value = outputs.frame_interval.value = 0.f;
   outputs.temporal_time.value = -1.;
+  m_arrival_seconds = time;
   processFrame(time);
   if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
   {

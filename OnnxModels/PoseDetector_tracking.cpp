@@ -47,8 +47,10 @@ bool PoseDetector::reEmitCoasted(PoseWorkflow draw)
     if(tk.kpts_smooth.empty() && !has_box)
       continue;
     DetectedPose p;
-    p.keypoints.reserve(tk.kpts_smooth.size());
-    for(const auto& k : tk.kpts_smooth)
+    const auto& shown = inputs.smoothing.value && inputs.smoothing_amount.value > 1.f
+                            && !tk.display.points.empty() ? tk.display.points : tk.kpts_smooth;
+    p.keypoints.reserve(shown.size());
+    for(const auto& k : shown)
       p.keypoints.push_back({k.x, k.y, k.z, k.score});
     // The 3D payload coasts with the id too (its last smoothed value, held
     // still — there is no motion model for it), so a CameraXYZ / BodyParams
@@ -114,6 +116,7 @@ void PoseDetector::resetSmoothers()
   m_smoother.reset();
   m_world_smoother.reset();
   m_prev_detail_kps.clear();
+  m_display_smoothing.points.clear();
   m_trans_smoother.reset();
   m_params_smoother.reset();
   m_offset_smoother.reset();
@@ -640,6 +643,8 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     // The tracker owns per-id One-Euro smoothing (no cross-identity bleed).
     Onnx::Track::Config cfg = m_tracker.config();
     cfg.smooth = inputs.smoothing.value;
+    cfg.display_amount = inputs.smoothing_amount.value;
+    cfg.arrival_seconds = m_arrival_seconds;
     cfg.weight_world_visibility = draw == PoseWorkflow::BlazePose;
     cfg.weight_joint_scores = !detailLandmarks(m_landmark_role)
                               && draw != PoseWorkflow::InstantHMR
@@ -777,11 +782,13 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
       {
         if(tk.id != id)
           continue;
-        if(tk.kpts_smooth.size() == m_instances[i].keypoints.size())
-          for(size_t k = 0; k < tk.kpts_smooth.size(); ++k)
+        const auto& shown = tk.display.points.empty() ? tk.kpts_smooth : tk.display.points;
+        if(shown.size() == m_instances[i].keypoints.size())
+          for(size_t k = 0; k < shown.size(); ++k)
           {
-            m_instances[i].keypoints[k].x = tk.kpts_smooth[k].x;
-            m_instances[i].keypoints[k].y = tk.kpts_smooth[k].y;
+            m_instances[i].keypoints[k].x = shown[k].x;
+            m_instances[i].keypoints[k].y = shown[k].y;
+            if(!tk.display.points.empty()) m_instances[i].keypoints[k].z = shown[k].z;
           }
         // The per-id smoothed 3D payload. A payload this frame's decode lacked
         // (e.g. a non-finite translation dropped) is filled with the track's

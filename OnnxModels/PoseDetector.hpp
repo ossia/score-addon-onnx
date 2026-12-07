@@ -327,9 +327,9 @@ public:
       bool value = true;
     } smoothing;
 
-    struct : halp::hslider_f32<"Smoothing Amount", halp::range{0., 1., 0.5}>
+    struct : halp::hslider_f32<"Smoothing Amount", halp::range{0., 5., 0.5}>
     {
-      halp_meta(description, "0 = responsive, 1 = very smooth");
+      halp_meta(description, "0–1: original response. 1–5: progressively steadier joints with more motion lag.");
     } smoothing_amount;
 
     struct : halp::toggle<"Track IDs">
@@ -1051,6 +1051,8 @@ private:
   Onnx::ModelRole m_detector_role;
   Onnx::PoseSmoother m_smoother;
   // Prior published native sample for the historical face/hand confidence blend.
+  double m_arrival_seconds{};
+  Onnx::ExtraJointSmoothing<PoseKeypoint> m_display_smoothing;
   std::vector<PoseKeypoint> m_prev_detail_kps;
   // Single-instance 3D payload smoothers (the tracker owns the per-id ones).
   Onnx::PoseSmoother m_world_smoother;  // 3 filters per world joint

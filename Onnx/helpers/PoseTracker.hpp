@@ -205,6 +205,8 @@ struct Config
   // and the ids on a real two-hand video about halve. 0 = off.
   float stitch_radius = 0.75f;
   float stitch_grow = 0.25f;
+  float display_amount{}; // >1: extra smoothing for publication only
+  double arrival_seconds{};
 };
 
 // ByteTrack 8-dim Kalman filter (state [x,y,a,h, vx,vy,va,vh], a = w/h).
@@ -362,6 +364,7 @@ struct Tracklet
 
   std::vector<Keypoint> kpts;        // last observed, motion-compensated
   std::vector<Keypoint> kpts_smooth; // One-Euro output (owned by this id)
+  ExtraJointSmoothing<Keypoint> display;
   PoseSmoother smoother;             // 2 filters per keypoint (x,y)
   // Last 3D payload (Detection::world/translation/params), smoothed when
   // Config::smooth (raw copy otherwise) — what a coasted frame re-emits. The
@@ -894,6 +897,7 @@ private:
     t.kpts = d.keypoints;
 
     updateLandmarks(t, d);
+    t.display.update(t.kpts_smooth, _cfg.arrival_seconds, _cfg.smooth ? _cfg.display_amount : 0.f);
     updatePayload(t, d);
 
     // EMA the per-track appearance embedding (kept L2-normalized).
@@ -999,6 +1003,7 @@ private:
       updateLandmarks(t, d);
     else
       t.kpts_smooth = d.keypoints; // start the filter on the first matched update
+    t.display.update(t.kpts_smooth, _cfg.arrival_seconds, _cfg.smooth ? _cfg.display_amount : 0.f);
     updatePayload(t, d); // fresh filters: the first sample passes through
     t.embedding = d.embedding;
     t.score = d.score;

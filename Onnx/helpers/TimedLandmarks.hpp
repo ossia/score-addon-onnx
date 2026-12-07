@@ -30,7 +30,7 @@ struct Sample
 // Weighted least squares in a local basis. Three measurements only support a
 // useful *line*: a parabola through three points gives no noise reduction.
 inline Vec
-polynomial(std::span<const Sample> a, double sigma, double bandwidth)
+polynomial(std::span<const Sample> a, double sigma, double bandwidth, double ridge = 0.)
 {
   int degree = a.size() >= 5 ? 2 : a.size() >= 2 ? 1 : 0;
   Vec c[3]{};
@@ -56,6 +56,8 @@ polynomial(std::span<const Sample> a, double sigma, double bandwidth)
           m[i][j] += w * v[i] * v[j];
       }
     }
+    // Above Amount 1 shrink slope and curvature toward a local constant.
+    for(int i=1; i<=degree; ++i) m[i][i] += ridge*m[0][0];
     // SPD normal matrix. For near-coincident times drop unidentifiable
     // higher orders; the lower-order leading block is already eliminated.
     for (int i = 0; i <= degree; ++i)
@@ -208,6 +210,8 @@ public:
     out.clear();
     if (!count)
       return -1.;
+    const double extra = std::clamp(amount - 1., 0., 4.);
+    const double noise_gain = extra > 0. ? std::exp2(extra) : 1.;
     amount = std::clamp(amount, 0., 1.);
     const double latest = frame(count - 1).t;
     int target = 0;
@@ -243,7 +247,7 @@ public:
       {
         const auto& points = world ? p.world : p.screen;
         const double noise = world ? .015 : .008;
-        const double sigma = noise * (.35 + 1.3 * amount);
+        const double sigma = noise * (.35 + 1.3 * amount) * noise_gain;
         // More polynomial smoothing: include a wider time neighbourhood,
         // clamp residuals sooner. Both modes retain the .5 reference tuning.
         const double huber = noise * (1.65 - 1.3 * amount);
@@ -271,7 +275,7 @@ public:
           }
           auto window = std::span<const Sample>(a.data(), n);
           auto xyz = mode == Method::RobustPolynomial
-                         ? polynomial(window, huber, bandwidth)
+                         ? polynomial(window, huber, bandwidth, .25 * extra)
                          : kalman(window, at, sigma);
           out.insert(
               out.end(),
