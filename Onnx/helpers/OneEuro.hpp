@@ -3,6 +3,7 @@
 // (std::isnan is folded to false there). Vendored fallback when standalone.
 #include <Onnx/helpers/compat/safe_math.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -108,6 +109,35 @@ inline float wrapPi(float a) noexcept
 }
 }
 
+// Confidence is a property of the measurement, not of the filtered output.
+// Attenuate the innovation BEFORE computing velocity: an occluded joint at
+// the opposite crop edge must not open the adaptive cutoff or move its state.
+// Confident measurements pass through the usual One-Euro unchanged. Scores
+// are not calibrated probabilities: ramp trust over the weak peak range,
+// rather than damping even reliable joints on a fast-moving subject.
+inline float landmarkTrust(float score) noexcept
+{
+  if(!detail::finiteValue(score))
+    return 0.f;
+  const float t = std::clamp((score - 0.15f) / (0.5f - 0.15f), 0.f, 1.f);
+  return t * t * (3.f - 2.f * t);
+}
+
+inline float filterLandmark(OneEuroFilter& f, float value, float trust, float dt = 1.f) noexcept
+{
+  if(!detail::finiteValue(value) || trust == 0.f)
+  {
+    // Keep the first finite value as a provisional position if we have no
+    // reliable history; a later missing sample then cannot keep jumping.
+    if(!f.initialized && detail::finiteValue(value))
+      return f.filter(value, dt);
+    return f.initialized ? f.x_prev : value;
+  }
+  if(f.initialized && trust < 1.f)
+    value = std::lerp(f.x_prev, value, trust);
+  return f.filter(value, dt);
+}
+
 // Per-entry kind for smoothParams' mask. Values are the mask bytes: 0 and 1
 // keep the original "non-zero = angle" meaning of a plain flag mask.
 enum ParamKind : std::uint8_t
@@ -178,8 +208,8 @@ inline void smoothParams(
 // Smooth x,y,z of each keypoint-like struct (fields x,y,z) in place: 3 filters
 // per point (s.f[3*i + {0,1,2}]). Confidence is not filtered. Same dt / NaN
 // rules as smoothParams.
-template <typename KP>
-inline void smoothXYZ(PoseSmoother& s, std::span<KP> kps, float dt)
+template <typename KP, typename Trust>
+inline void smoothXYZ(PoseSmoother& s, std::span<KP> kps, float dt, Trust trust)
 {
   s.ensure(kps.size() * 3);
   for(std::size_t i = 0; i < kps.size(); ++i)
@@ -188,10 +218,17 @@ inline void smoothXYZ(PoseSmoother& s, std::span<KP> kps, float dt)
     if(!detail::finiteValue(k.x) || !detail::finiteValue(k.y)
        || !detail::finiteValue(k.z))
       continue;
-    k.x = s.f[3 * i + 0].filter(k.x, dt);
-    k.y = s.f[3 * i + 1].filter(k.y, dt);
-    k.z = s.f[3 * i + 2].filter(k.z, dt);
+    const float w = trust(k);
+    k.x = filterLandmark(s.f[3 * i + 0], k.x, w, dt);
+    k.y = filterLandmark(s.f[3 * i + 1], k.y, w, dt);
+    k.z = filterLandmark(s.f[3 * i + 2], k.z, w, dt);
   }
+}
+
+template <typename KP>
+inline void smoothXYZ(PoseSmoother& s, std::span<KP> kps, float dt)
+{
+  smoothXYZ(s, kps, dt, [](const KP&) { return 1.f; });
 }
 
 // Smooths the 5 scalars of a ROI rect (cx, cy, w, h, angle) across frames so the

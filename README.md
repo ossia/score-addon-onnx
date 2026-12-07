@@ -16,3 +16,9 @@ their source trees and pass `FETCHCONTENT_SOURCE_DIR_GSL` and
 `FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON` to CMake. The score Flatpak manifest does
 this with checksum-pinned archives and shares the single `/app` ONNX Runtime
 installation between this addon and sherpa-plugins.
+
+## Live camera pose
+
+See [live pose diagnosis, presets and replay](tests/pose-motion/README.md) for
+ViTPose / CIGPose on the webcam take and the single-performer SpikePose MAM-v2
+export and parity checks. No third-party checkpoints are bundled.

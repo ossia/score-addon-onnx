@@ -79,6 +79,8 @@ struct ModelRole
   int num_keypoints = 0; // landmark/pose keypoint count when known
   int num_inputs = 1;    // model input count (PINTO mmpose-post adds [1,2] bbox)
 
+  bool cigpose = false; // cigpose_meta export: clipped resize + raw SimCC peaks
+
   bool valid() const noexcept { return kind != ModelKind::Unknown; }
 };
 

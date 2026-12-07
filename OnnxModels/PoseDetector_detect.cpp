@@ -78,7 +78,19 @@ Onnx::ROI::Rect PoseDetector::detectionRect(
       // A whole-hand or body box: mmpose's 1.25 padding.
       const Onnx::Rect box{
           det.box().x * W, det.box().y * H, det.w * W, det.h * H};
-      return Onnx::ROI::topdownRect(box, mw, mh, 1.25f);
+      auto r = Onnx::ROI::topdownRect(box, mw, mh, 1.25f);
+      if(role.cigpose)
+      {
+        // run_onnx.py preprocess_person crops the intersection with the
+        // frame and resizes THAT, even when clipping changed its aspect.
+        // Zero-padding a close-up person instead leaves much of the input
+        // black and allows unseen joints to jump between padding edges.
+        auto edge = [](float v, int limit) { return std::trunc(std::clamp(v, 0.f, float(limit))); };
+        const float x0 = edge(r.cx - 0.5f * r.w, W), x1 = edge(r.cx + 0.5f * r.w, W);
+        const float y0 = edge(r.cy - 0.5f * r.h, H), y1 = edge(r.cy + 0.5f * r.h, H);
+        r = {0.5f * (x0 + x1), 0.5f * (y0 + y1), x1 - x0, y1 - y0, 0.f};
+      }
+      return r;
     }
   }
 }

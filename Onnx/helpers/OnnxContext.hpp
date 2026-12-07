@@ -44,6 +44,9 @@ struct Options
   // newer (10-bit mantissa): harmless for images, audible for audio, where a
   // model that boosts part of the spectrum amplifies the noise floor.
   bool tf32 = true;
+  // Thresholded spiking layers amplify tiny convolution differences. Opt out
+  // of cuDNN algorithm search for graphs validated with its DEFAULT kernel.
+  bool default_conv_algo = false;
 
   // For the audio nodes: full float32 precision.
   static Options precise() { return {.tf32 = false}; }
@@ -144,7 +147,7 @@ try
     const std::vector values{
         device_id_str,
         "kNextPowerOfTwo",
-        "EXHAUSTIVE",
+        opts.default_conv_algo ? "DEFAULT" : "EXHAUSTIVE",
         "1",
         "1",
         "1",
@@ -153,8 +156,8 @@ try
         opts.tf32 ? "1" : "0"};
     Ort::ThrowOnError(api.UpdateCUDAProviderOptions(
         cuda_option_v2, keys.data(), values.data(), keys.size()));
-    // FIXME release options
     session_options.AppendExecutionProvider_CUDA_V2(*cuda_option_v2);
+    api.ReleaseCUDAProviderOptions(cuda_option_v2);
   }
 
   if (requested_provider == "tensorrt" && contains(p, "tensorrt"))

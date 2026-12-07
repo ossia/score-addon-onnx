@@ -109,11 +109,11 @@ const uint8_t* landmarkBorder(const Onnx::ModelRole& role)
 }
 
 // The affine a landmark crop is sampled through; keypoints still map back
-// through the crop affine itself. Only InstantHMR differs (pixel-centre
-// resize, see instantHmrSampleAffine). Shared by both paths like the border.
+// through the crop affine itself. The cv2.resize exports differ (pixel-centre
+// resize, see resizeSampleAffine). Shared by both paths like the border.
 Onnx::Affine landmarkSampleAffine(const Onnx::ModelRole& role, const Onnx::Affine& M)
 {
-  return role.kind == Onnx::ModelKind::InstantHmr ? instantHmrSampleAffine(M) : M;
+  return role.kind == Onnx::ModelKind::InstantHmr || role.cigpose ? resizeSampleAffine(M) : M;
 }
 
 // A landmark model's second input, per element type: SimCC's int64 [N,2]
@@ -130,8 +130,8 @@ bool isCliffInput(const Onnx::ModelSpec& spec)
 // keypoints. Shared by the single-crop and batched-slice paths. `world` (when
 // non-null) receives the model's world-space 3D keypoints in METERS
 // (hip-origin) for models that emit them — BlazePose full-body's [1,117]
-// (39*3) world output. World coordinates are crop-independent: they bypass the
-// affine un-mapping the screen keypoints go through.
+// (39*3) world output. World coordinates bypass the screen affine; the caller rotates their
+// crop-local axes into camera axes without scaling or translation.
 void decodeLandmark(
     const Onnx::ModelRole& role, const Onnx::ModelSpec& spec,
     std::span<Ort::Value> outspan, int mw, int mh, float min_conf,
@@ -286,6 +286,7 @@ void decodeLandmark(
     {
       Onnx::RTMPose::OutputFormat fmt;
       auto config = Onnx::RTMPose::detectConfig(outspan, &fmt);
+      config.peak_score = role.cigpose;
       config.input_width = mw;
       config.input_height = mh;
       std::optional<Onnx::RTMPose::PoseResult> r;
@@ -693,13 +694,15 @@ float PoseDetector::landmarkKeypoints(
     out.push_back({p.x / iw, p.y / ih, k.z, c});
     sum_conf += c;
   }
-  // World coordinates are metric and crop-independent: no affine mapping.
+  // No pixel scaling or translation for metric coordinates.
   if(out_world)
   {
     out_world->reserve(wkps.size());
     for(const auto& k : wkps)
       out_world->push_back({k.x, k.y, k.z, score_conf ? k.conf * cs : k.conf});
   }
+  if(out_world && role.kind == Onnx::ModelKind::BlazePoseLandmark)
+    projectBlazeWorld(*out_world, M);
   if(score_conf)
     return sum_conf > 0.f ? cs : -1.f; // every joint unusable: no pose
   // A model's own instance score (BlazePose's pose presence) over the joints'.
@@ -788,11 +791,13 @@ void PoseDetector::runLandmarkBatch(
     }
     if(score_conf && sum <= 0.f)
       return; // every joint unusable: no pose
-    // World coordinates are metric and crop-independent: no affine mapping.
+    // No pixel scaling or translation for metric coordinates.
     pose.world.reserve(wkps.size());
     for(const auto& k : wkps)
       pose.world.push_back(
           {k.x, k.y, k.z, score_conf ? k.conf * det_score : k.conf});
+    if(role.kind == Onnx::ModelKind::BlazePoseLandmark)
+      projectBlazeWorld(pose.world, M);
     pose.translation = m_trans_scratch;
     pose.body_params = m_params_scratch;
     pose.rig_offset = m_offset_scratch;
@@ -1063,7 +1068,12 @@ bool PoseDetector::publishLandmark(
     return false;
   }
 
-  DetectedPose detected;
+  // Keep the published vectors' capacity across frames, including the
+  // recurrent camera path. Reset the fields not assigned by the decoder.
+  auto& out = outputs.detection.value;
+  auto& detected = out ? *out : out.emplace();
+  detected.box = {};
+  detected.class_id = -1;
   detected.keypoints = m_kp_scratch;
   detected.world = m_world_scratch; // metric coords: not affine-mapped
   detected.translation = m_trans_scratch;
@@ -1071,9 +1081,11 @@ bool PoseDetector::publishLandmark(
   detected.rig_offset = m_offset_scratch;
   detected.mean_confidence = mean_conf;
   detected.track_id = track_id; // set BEFORE draw so the id-color applies
-  applySmoothing(detected, role.kind != Onnx::ModelKind::InstantHmr);
+  applySmoothing(detected, role.kind != Onnx::ModelKind::InstantHmr
+                           && role.kind != Onnx::ModelKind::HandLandmark
+                           && role.kind != Onnx::ModelKind::FaceMeshLandmark,
+                 role.kind == Onnx::ModelKind::BlazePoseLandmark);
   fillBoxFromKeypoints(detected);
-  outputs.detection.value = std::move(detected);
   // Snapshot the NATIVE keypoints before finalizeSingle() remaps them in place,
   // so the tracking-ROI loop (which indexes native joints) sees native data.
   m_native_keypoints = outputs.detection.value->keypoints;

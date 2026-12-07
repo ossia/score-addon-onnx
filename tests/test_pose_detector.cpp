@@ -632,6 +632,45 @@ TEST_CASE("OnnxRunContext exposes the graph's custom metadata", "[onnx][pose]")
   CHECK(pctx.metadata().empty());
 }
 
+TEST_CASE("BlazePose world smoothing discounts occlusions, not metric motion", "[pose]")
+{
+  using K = OnnxModels::PoseKeypoint;
+  Onnx::PoseSmoother weighted, reference;
+  constexpr float dt = 1.f / 15.f;
+  const auto trust = [](const K& k) { return Onnx::landmarkTrust(k.confidence); };
+  std::array<K, 1> a{}, b{};
+  auto update = [&](K k, bool observed) {
+    a[0] = b[0] = k;
+    Onnx::smoothXYZ(weighted, std::span<K>(a), dt, trust);
+    if(observed) // reference gets only the usable observations
+      Onnx::smoothXYZ(reference, std::span<K>(b), dt);
+    CHECK(a[0].confidence == k.confidence);
+    for(int axis = 0; axis < 3; ++axis)
+    {
+      CHECK(weighted.f[axis].x_prev == reference.f[axis].x_prev);
+      CHECK(weighted.f[axis].dx_prev == reference.f[axis].dx_prev);
+    }
+  };
+  update({-.2f, .3f, -.4f, .9f}, true);
+  update({-.1f, .2f, -.3f, .9f}, true);
+  const K last = a[0];
+  update({.9f, -.8f, .7f, .05f}, false);
+  CHECK(a[0].x == last.x);
+  CHECK(a[0].y == last.y);
+  CHECK(a[0].z == last.z);
+  update({0.f, .1f, -.2f, .95f}, true);
+}
+
+TEST_CASE("BlazePose world joints follow the crop rotation, not its size or centre", "[pose]")
+{
+  std::array<OnnxModels::PoseKeypoint, 1> joints{{{1.f, 2.f, -0.3f, 0.42f}}};
+  OnnxModels::projectBlazeWorld(joints, Onnx::Affine{0.f, -4.f, 123.f, 4.f, 0.f, 37.f});
+  CHECK(joints[0].x == -2.f);
+  CHECK(joints[0].y == 1.f);
+  CHECK(joints[0].z == -0.3f);
+  CHECK(joints[0].confidence == 0.42f);
+}
+
 // BlazePose's world output follows the Skeleton remap like the keypoints
 // (not the native 33 joints), coasts with its track id, and
 // CameraXYZArray falls back to WorldXYZArray without a translation.
@@ -655,6 +694,19 @@ TEST_CASE("BlazePose world: remapped, tracked, and in the 3D formats", "[onnx][p
   REQUIRE(nat.world.size() == 33);
   REQUIRE(nat.keypoints.size() == 33);
   CHECK(native.node.outputs.geometry.value.size() == 33 * 3);
+
+  native.node.inputs.data_format.value = F::WorldXYZConfidence;
+  native.node.inputs.min_confidence.value = 0.5f;
+  native.run();
+  REQUIRE(native.node.outputs.detection.value.has_value());
+  const auto& fixed = native.node.outputs.geometry.value;
+  const auto& world = native.node.outputs.detection.value->world;
+  REQUIRE(fixed.size() == 33 * 4);
+  for(size_t j = 0; j < world.size(); ++j)
+  {
+    CHECK(fixed[4*j] == world[j].x);
+    CHECK(fixed[4*j+3] == world[j].confidence);
+  }
 
   Harness coco{body_jpg, det, lm};
   coco.node.inputs.skeleton_type.value = T::Coco17;
@@ -1012,7 +1064,7 @@ TEST_CASE("InstantHMR: batched multi-instance == per-crop inference", "[onnx][po
     const auto M = Onnx::ROI::rectToAffine(r, 224, 224);
     const uint8_t black[3] = {0, 0, 0};
     auto t = OnnxModels::fusedAffineTensor(
-        spec.inputs[0], src, OnnxModels::instantHmrSampleAffine(M), 224, 224,
+        spec.inputs[0], src, OnnxModels::resizeSampleAffine(M), 224, 224,
         OnnxModels::normMeanStd(
             Onnx::TensorLayout::NchwRgb, {123.675f, 116.28f, 103.53f},
             {58.395f, 57.12f, 57.375f}),
@@ -2076,6 +2128,98 @@ TEST_CASE("InstantHMR pipeline benchmark", "[.bench][instanthmr]")
         CHECK(h.node.outputs.count.value == (np > 1 ? np : 0));
         report(what, s);
       }
+    }
+  }
+}
+
+TEST_CASE("A weak joint cannot pull the live track's filter", "[pose][smoothing]")
+{
+  using namespace Onnx::Track;
+  Config cfg;
+  cfg.min_hits = 1;
+  cfg.weight_joint_scores = true;
+  PoseTracker tr;
+  tr.configure(cfg);
+  Detection d{};
+  d.box = {0.5f, 0.5f, 0.4f, 0.7f};
+  d.score = 0.9f;
+  d.keypoints = {{0.4f, 0.6f, 0.f, 0.9f}};
+  tr.update({d});
+  d.keypoints[0] = {1.3f, -0.1f, 0.f, 0.f};
+  tr.update({d});
+  REQUIRE(tr.tracks().size() == 1);
+  CHECK(tr.tracks()[0].kpts_smooth[0].x == 0.4f);
+  CHECK(tr.tracks()[0].kpts_smooth[0].score == 0.f);
+  d.keypoints[0] = {0.5f, 0.6f, 0.f, 1.f};
+  tr.update({d});
+  const auto& k = tr.tracks()[0].kpts_smooth[0];
+  CHECK(k.x > 0.4f);
+  CHECK(k.x <= 0.5f);
+  CHECK(k.y == 0.6f);
+}
+
+TEST_CASE("Detail tracks do not pull the first matched hand toward its birth crop", "[pose][hand]")
+{
+  using namespace Onnx::Track;
+  Onnx::ModelRole hand;
+  hand.kind = Onnx::ModelKind::SimccPose;
+  hand.domain = Onnx::ModelDomain::Hand;
+  REQUIRE(OnnxModels::detailLandmarks(hand)); // a hand despite the SimCC draw workflow
+  Config cfg;
+  cfg.weight_joint_scores = false;
+  cfg.min_hits = 1;
+  PoseTracker tracker;
+  tracker.configure(cfg);
+  Detection d{};
+  d.box = {0.5f, 0.5f, 0.4f, 0.4f};
+  d.score = 0.95f;
+  d.keypoints = {{0.4f, 0.5f, 0.f, 0.9f}};
+  tracker.update({d});
+  d.keypoints[0].x = 0.6f;
+  tracker.update({d});
+  REQUIRE(tracker.tracks().size() == 1);
+  CHECK(tracker.tracks()[0].kpts_smooth[0].x == 0.6f);
+}
+
+TEST_CASE("CIGPose scores a joint by its weaker raw SimCC peak", "[pose][smoothing]")
+{
+  const float x[]{-1.f, 0.9f, 0.8f, -0.5f}, y[]{0.6f, -1.f, 0.f, 0.f};
+  const auto k = Onnx::RTMPose::SimCC::decode(x, y, 2, 2, 2, 1, 1, 2.f, true);
+  REQUIRE(k.size() == 2);
+  CHECK(k[0].confidence == 0.6f);
+  CHECK(k[1].confidence == 0.f);
+}
+
+TEST_CASE("SpikePose camera steps agree with the upstream sequence", "[onnx][pose][spikepose][model]")
+{
+  const auto lm = TestPaths::env("ONNX_TEST_SPIKEPOSE");
+  const auto dir = TestPaths::env("ONNX_TEST_SPIKEPOSE_FIXTURE");
+  if(lm.empty() || dir.empty())
+    SKIP("export_spikepose.py --fixture-dir writes the upstream oracle");
+  const auto ref = QJsonDocument::fromJson(
+      QByteArray::fromStdString(TestPaths::slurp(dir + "/reference.json"))).array();
+  REQUIRE(ref.size() == 4);
+  Harness h(dir + "/1.png", {}, lm);
+  h.node.inputs.smoothing.value = false;
+  h.node.inputs.hold_frames.value = 0;
+  for(int i = 0; i < ref.size(); ++i)
+  {
+    h.image = QImage(QString::fromStdString(dir + '/' + std::to_string(i + 1) + ".png"))
+                  .convertToFormat(QImage::Format_RGBA8888);
+    REQUIRE(h.image.size() == QSize{256, 256});
+    h.run();
+    const auto& p = h.node.outputs.detection.value;
+    REQUIRE(p.has_value());
+    REQUIRE(p->keypoints.size() == 16);
+    const auto frame = ref[i].toArray();
+    REQUIRE(frame.size() == 16);
+    for(int j = 0; j < frame.size(); ++j)
+    {
+      const auto pt = frame[j].toArray();
+      REQUIRE(pt.size() == 3);
+      CHECK(p->keypoints[j].x * 256 == pt[0].toDouble());
+      CHECK(p->keypoints[j].y * 256 == pt[1].toDouble());
+      CHECK(std::fabs(p->keypoints[j].confidence - std::clamp(pt[2].toDouble(), 0., 1.)) < 3e-4);
     }
   }
 }

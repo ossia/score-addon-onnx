@@ -48,6 +48,25 @@ inline bool finitef(float v) noexcept
   return !ossia::safe_isnan(v) && !ossia::safe_isinf(v);
 }
 
+// MediaPipe WorldLandmarkProjectionCalculator: the world head is hip-centred
+// and metric, but its x/y axes follow the landmark crop. Rotate them into
+// camera-image axes without applying the crop translation or pixel scale.
+inline void projectBlazeWorld(std::span<PoseKeypoint> joints, const Onnx::Affine& M)
+{
+  if(joints.empty() || (M.m3 == 0.f && M.m0 > 0.f))
+    return;
+  const float norm = std::hypot(M.m0, M.m3);
+  if(!(norm > 0.f) || !finitef(norm))
+    return;
+  const float c = M.m0 / norm, s = M.m3 / norm;
+  for(auto& joint : joints)
+  {
+    const float x = joint.x, y = joint.y;
+    joint.x = c * x - s * y;
+    joint.y = s * x + c * y;
+  }
+}
+
 // Fill pose.box (top-left normalized form) from the confident keypoints' bbox,
 // unless it is already set (box-only detections set it from the detector).
 inline void fillBoxFromKeypoints(DetectedPose& pose)
@@ -126,6 +145,13 @@ inline void fillCanvas(
   {
     std::memcpy(dst, src, n);
   }
+}
+
+// A hand SimCC model and a WiLoR head use body drawing workflows, but their
+// score calibration and next-frame hand ROI must retain the hand policy.
+inline bool detailLandmarks(const Onnx::ModelRole& r)
+{
+  return r.domain == Onnx::ModelDomain::Hand || r.domain == Onnx::ModelDomain::Face;
 }
 
 // Map a classified model role to the PoseWorkflow used for drawing/skeletons.
@@ -278,7 +304,7 @@ inline Onnx::ROI::Rect rectFromAffine(const Onnx::Affine& M, int mw, int mh) noe
   return {M.m2 + 0.5f * w, M.m5 + 0.5f * h, w, h, 0.f};
 }
 
-// The affine InstantHMR's crop is SAMPLED with, from the crop affine M that
+// The affine a cv2.resize crop is SAMPLED with, from the crop affine M that
 // maps its keypoints back. Upstream resizes the square patch with
 // cv2.resize(INTER_LINEAR), which reads crop pixel u at the patch's
 // (u + 0.5) * s - 0.5 (pixel centres), while it maps the regressed joints back
@@ -286,7 +312,7 @@ inline Onnx::ROI::Rect rectFromAffine(const Onnx::Affine& M, int mw, int mh) noe
 // (s - 1) / 2 source px (1 px for a 672 px square) off what the model was
 // trained on: shifting only the sampling reproduces upstream exactly, and the
 // back-map stays M. Axis-aligned M only (InstantHMR ROIs are never rotated).
-inline Onnx::Affine instantHmrSampleAffine(Onnx::Affine M) noexcept
+inline Onnx::Affine resizeSampleAffine(Onnx::Affine M) noexcept
 {
   M.m2 += 0.5f * (M.m0 - 1.f);
   M.m5 += 0.5f * (M.m4 - 1.f);

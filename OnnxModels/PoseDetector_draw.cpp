@@ -759,6 +759,8 @@ sourceFor(PoseWorkflow wf, int num_kps)
     case PoseWorkflow::RTMPose_Whole:
     case PoseWorkflow::ViTPose:
     case PoseWorkflow::YOLOPose:
+      if(num_kps == 16 || num_kps == 14)
+        return std::nullopt; // MPII / AIC is not a COCO-17 remap source
       return (num_kps == 21)    ? S::Hands21
              : (num_kps == 133) ? S::Wholebody133
                                 : S::Coco17;
@@ -959,6 +961,16 @@ void PoseDetector::appendGeometry(
       out.push_back(kp.z);
       out.push_back(kp.confidence);
     }
+    return;
+  }
+
+  // Index j always starts at 4*j. Unlike WorldXYZArray, this is for rigs,
+  // not a point cloud. Never silently substitute screen units for metres.
+  if(format == KeypointOutputFormat::WorldXYZConfidence)
+  {
+    out.reserve(out.size() + pose.world.size() * 4);
+    for(const auto& k : pose.world)
+      out.insert(out.end(), {k.x, k.y, k.z, k.confidence});
     return;
   }
 
