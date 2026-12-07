@@ -594,13 +594,6 @@ public:
           "Maximum future evidence for the temporal outlet, not a delay added "
           "to inference.");
     } lookahead;
-    struct : halp::val_port<"Frame PTS (s)", std::optional<double>>
-    {
-      halp_meta(
-          description,
-          "Optional source timestamp in seconds paired with this texture. "
-          "Otherwise measure changed-texture arrival time.");
-    } frame_pts;
 
   } inputs;
 
@@ -781,7 +774,9 @@ public:
 
 private:
   Onnx::Temporal::History<PoseKeypoint> m_temporal;
-  void processFrame(double time, bool source_time);
+  friend struct PoseDetectorReplay; // test harness: deterministic simulated arrivals
+  void onFreshFrame(double arrival_seconds);
+  void processFrame(double arrival_seconds);
   // --- Two-stage building blocks ---
   // Stage 1: run the detector on the full frame (and on the Detector Tiles),
   // return detections in image-normalized [0,1] coordinates (letterbox

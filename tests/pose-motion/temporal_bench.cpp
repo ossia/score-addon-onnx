@@ -108,7 +108,7 @@ int main(int argc, char** argv)
           {
             auto method
                 = alg == 5 ? Method::KalmanRTS : Method::RobustPolynomial;
-            h.begin(t, method, 960, 540, true, true);
+            h.begin(t, method, 960, 540, true);
             std::fill(
                 kp.begin(),
                 kp.end(),

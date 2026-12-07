@@ -2239,7 +2239,7 @@ TEST_CASE(
     {
       CHECK(
           std::abs(
-              h.begin(i * .008, method, 100, 100, true, true)
+              h.begin(i * .008, method, 100, 100, true)
               - (i ? .008 : 0.))
           < 1e-12);
       h.add(17, kp, kp);
@@ -2258,25 +2258,24 @@ TEST_CASE(
         method,
         100,
         100,
-        true,
         true); // no fresh observation; no predicted record
     CHECK(h.emit(0., .5, out) == .1);
     CHECK(out.empty());
-    h.begin(.11, method, 100, 100, true, true);
+    h.begin(.11, method, 100, 100, true);
     h.add(17, {{1.f, 0.f, 0.f, 1.f}, {.4f, .6f, .1f, 0.f}}, {});
     h.emit(0., .5, out);
     REQUIRE(out.size() == 11);
     CHECK(out[3] == 1.f);
     CHECK(out[10] == 0.f);
-    CHECK(h.begin(.11, method, 100, 100, true, true) == 0.); // repeated PTS
-    CHECK(h.begin(.01, method, 100, 100, true, true) == 0.); // seek
+    CHECK(h.begin(.11, method, 100, 100, true) == 0.); // repeated PTS
+    CHECK(h.begin(.01, method, 100, 100, true) == 0.); // seek
     CHECK(
-        h.begin(2., method, 100, 100, true, true)
+        h.begin(2., method, 100, 100, true)
         == 1.99); // reset, but report the capture stall
     h.add(42, kp, {});
     CHECK(h.emit(.050, .5, out) == 2.);
     CHECK(out[0] == 42);
-    h.begin(2.01, Method::Off, 100, 100, true, true);
+    h.begin(2.01, Method::Off, 100, 100, true);
     h.add(42, kp, {});
     CHECK(h.emit(.050, .5, out) < 0.);
     CHECK(out.empty());
@@ -2295,7 +2294,7 @@ TEST_CASE(
     std::vector<float> geometry;
     auto step = [&](int i)
     {
-      history.begin(i / 120., method, 960, 540, true, true);
+      history.begin(i / 120., method, 960, 540, true);
       history.add(13, face, {});
       history.emit(.017, .5, geometry);
     };
