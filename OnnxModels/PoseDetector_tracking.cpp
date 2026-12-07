@@ -158,6 +158,7 @@ void PoseDetector::smooth3D(DetectedPose& pose, bool weight_world_visibility)
 
 void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold, bool weight_world_visibility)
 {
+  m_temporal.add(pose.track_id, pose.keypoints, pose.world);
   m_lost_frames = 0; // we have a pose this frame
   if(!inputs.smoothing.value)
   {
@@ -768,6 +769,8 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     {
       const int id = (i < ids.size()) ? ids[i] : -1;
       m_instances[i].track_id = id;
+      if (id >= 0)
+        m_temporal.add(id, m_instances[i].keypoints, m_instances[i].world);
       if(id < 0 || !inputs.smoothing.value)
         continue;
       for(const auto& tk : m_tracker.tracks())

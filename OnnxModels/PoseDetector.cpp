@@ -3,6 +3,7 @@
 
 #include <OnnxModels/JobPool.hpp>
 
+#include <chrono>
 #include <stdexcept>
 
 namespace OnnxModels
@@ -249,6 +250,7 @@ void PoseDetector::syncModel(
 
 void PoseDetector::resetTracking()
 {
+  m_temporal.reset();
   if(const auto& m = m_landmark_models.model(); m && m->spike)
     m->spike->fresh = true;
   m_have_prev_roi = false;
@@ -528,6 +530,58 @@ try
   if(!in_tex.bytes)
     return;
 
+  // This CPU texture has no capture timestamp. Measure entry (not inference
+  // completion) unless the graph supplies a distinct source PTS for each frame.
+  const bool active
+      = inputs.temporal_method.value != Onnx::Temporal::Method::Off;
+  const auto pts = inputs.frame_pts.value;
+  const bool source_time = pts && *pts >= 0. && !ossia::safe_isnan(*pts)
+                           && !ossia::safe_isinf(*pts);
+  double time = 0.;
+  if (active)
+  {
+    if (source_time)
+      time = *pts;
+    else
+    {
+      // A relative epoch also preserves sub-frame precision when a downstream
+      // score value is represented as float seconds.
+      using Clock = std::chrono::steady_clock;
+      static const auto origin = Clock::now();
+      time = std::chrono::duration<double>(Clock::now() - origin).count();
+    }
+  }
+  outputs.temporal_geometry.value.clear();
+  outputs.temporal_age.value = outputs.frame_interval.value = 0.f;
+  outputs.temporal_time.value = -1.;
+  processFrame(time, source_time);
+  if (active)
+  {
+    const double target = m_temporal.emit(
+        std::clamp(double(inputs.lookahead.value), 0., 50.) * .001,
+        inputs.smoothing_amount.value,
+        outputs.temporal_geometry.value);
+    outputs.temporal_time.value = target;
+    if (target >= 0.)
+      outputs.temporal_age.value = float((time - target) * 1000.);
+  }
+}
+catch (const std::exception& e)
+{
+  m_temporal.reset();
+  outputs.temporal_geometry.value.clear();
+  failures.failed(name(), inputs.model.file.filename, e.what());
+}
+catch (...)
+{
+  m_temporal.reset();
+  outputs.temporal_geometry.value.clear();
+  failures.failed(name(), inputs.model.file.filename, "unknown error");
+}
+
+void PoseDetector::processFrame(double time, bool source_time)
+{
+  auto& in_tex = inputs.image.texture;
   // Parse the custom class-names file once, when it changes (the file_port
   // loads the bytes for us). One name per line; blank lines kept so line N maps
   // to class id N.
@@ -580,7 +634,10 @@ try
         && (wf == PoseWorkflow::BoxDetection
             || (wf == PoseWorkflow::Auto && !have_landmark));
   if(!box_only && !have_landmark)
+  {
+    m_temporal.reset();
     return;
+  }
 
   ONNX_PROF_FRAME(); // counts only frames that actually process
 
@@ -592,7 +649,18 @@ try
 
   // Until the models this frame runs have arrived.
   if(box_only ? !det_ctx : (!ctx || (have_det && !det_ctx)))
+  {
+    m_temporal.reset();
     return;
+  }
+  outputs.frame_interval.value = 1000.
+                                 * m_temporal.begin(
+                                     time,
+                                     inputs.temporal_method.value,
+                                     in_tex.width,
+                                     in_tex.height,
+                                     inputs.track_ids.value,
+                                     source_time);
 
   Onnx::ImageView src{
       reinterpret_cast<const uint8_t*>(in_tex.bytes), in_tex.width,
@@ -787,16 +855,5 @@ try
     }
   }
 }
-catch(const std::exception& e)
-{
-  // A frame that fails (a bad crop, an odd output shape, an ORT error) is
-  // reported and skipped; the node keeps running.
-  failures.failed(name(), inputs.model.file.filename, e.what());
-}
-catch(...)
-{
-  failures.failed(name(), inputs.model.file.filename, "unknown error");
-}
-
 
 } // namespace OnnxModels

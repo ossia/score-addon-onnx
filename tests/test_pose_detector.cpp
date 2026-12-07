@@ -2223,3 +2223,108 @@ TEST_CASE("SpikePose camera steps agree with the upstream sequence", "[onnx][pos
     }
   }
 }
+
+TEST_CASE(
+    "Timed joint outputs respect timestamps, visibility and track lifetimes",
+    "[onnx][pose][temporal]")
+{
+  using namespace Onnx::Temporal;
+  using P = OnnxModels::PoseKeypoint;
+  for (auto method : {Method::KalmanRTS, Method::RobustPolynomial})
+  {
+    History<P> h;
+    std::vector<float> out;
+    std::vector<P> kp{{.4f, .6f, .1f, .9f}};
+    for (int i = 0; i < 12; ++i)
+    {
+      CHECK(
+          std::abs(
+              h.begin(i * .008, method, 100, 100, true, true)
+              - (i ? .008 : 0.))
+          < 1e-12);
+      h.add(17, kp, kp);
+      h.add(23, {{.9f, .7f, 0.f, 1.f}}, {});
+      const double stamp = h.emit(.017, .5, out);
+      CHECK(std::abs(stamp - std::max(0, i - 2) * .008) < 1e-12);
+      REQUIRE(out.size() == 18);
+      CHECK(out[0] == 17);
+      CHECK(out[3] == kp[0].x);
+      CHECK(out[7] == kp[0].x);
+      CHECK(out[11] == 23);
+      CHECK(out[14] == .9f);
+    }
+    h.begin(
+        .1,
+        method,
+        100,
+        100,
+        true,
+        true); // no fresh observation; no predicted record
+    CHECK(h.emit(0., .5, out) == .1);
+    CHECK(out.empty());
+    h.begin(.11, method, 100, 100, true, true);
+    h.add(17, {{1.f, 0.f, 0.f, 1.f}, {.4f, .6f, .1f, 0.f}}, {});
+    h.emit(0., .5, out);
+    REQUIRE(out.size() == 11);
+    CHECK(out[3] == 1.f);
+    CHECK(out[10] == 0.f);
+    CHECK(h.begin(.11, method, 100, 100, true, true) == 0.); // repeated PTS
+    CHECK(h.begin(.01, method, 100, 100, true, true) == 0.); // seek
+    CHECK(
+        h.begin(2., method, 100, 100, true, true)
+        == 1.99); // reset, but report the capture stall
+    h.add(42, kp, {});
+    CHECK(h.emit(.050, .5, out) == 2.);
+    CHECK(out[0] == 42);
+    h.begin(2.01, Method::Off, 100, 100, true, true);
+    h.add(42, kp, {});
+    CHECK(h.emit(.050, .5, out) < 0.);
+    CHECK(out.empty());
+  }
+}
+
+TEST_CASE(
+    "Temporal estimators allocate nothing at steady topology",
+    "[onnx][pose][temporal]")
+{
+  using namespace Onnx::Temporal;
+  for (auto method : {Method::KalmanRTS, Method::RobustPolynomial})
+  {
+    History<OnnxModels::PoseKeypoint> history;
+    std::vector<OnnxModels::PoseKeypoint> face(478, {.5f, .2f, .1f, .97f});
+    std::vector<float> geometry;
+    auto step = [&](int i)
+    {
+      history.begin(i / 120., method, 960, 540, true, true);
+      history.add(13, face, {});
+      history.emit(.017, .5, geometry);
+    };
+    for (int i = 0; i < capacity; ++i)
+      step(i);
+    AllocCounter::begin(1);
+    for (int i = capacity; i < capacity + 30; ++i)
+      step(i);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+    CHECK(geometry.size() == 3 + 4 * 478);
+  }
+}
+
+TEST_CASE("Temporal estimators agree with known irregular-time solutions", "[onnx][pose][temporal]")
+{
+  using namespace Onnx::Temporal;
+  constexpr double t[]{0., .008, .020, .028, .037};
+  constexpr double y[]{.4, .408, .58, .45, .458}, c[]{.9, .96, .2, .8, .9};
+  // Independent dense batch MAP: first velocity variance 16; diag(w/R)
+  // measurement precision plus H'Q^-1 H for each state transition H=[-F I].
+  constexpr double batch[]{.39953863, .41313534, .43352635, .44704421, .46218720};
+  std::array<Sample, 5> a;
+  for(int i = 0; i < 5; ++i) a[i] = {t[i], {y[i],0.,0.}, c[i]*c[i]};
+  for(int i = 0; i < 5; ++i) CHECK(std::abs(kalman(a,i,.008).x - batch[i]) < 1e-7);
+  for(auto& s : a)
+  {
+    s.t -= .020;
+    s.p = {.4 + 3.*s.t - 52.*s.t*s.t, 0., 0.};
+  }
+  CHECK(std::abs(polynomial(a,.008,.035).x - .4) < 1e-12);
+}
