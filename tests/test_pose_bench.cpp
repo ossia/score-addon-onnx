@@ -128,6 +128,12 @@ void applyPreset(
             ports.detector_tiles.value = i;
         }(in);
         break;
+      case 38:
+        in.temporal_method.value = static_cast<Onnx::Temporal::Method>(i);
+        break;
+      case 39:
+        in.lookahead.value = f;
+        break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })
@@ -230,7 +236,9 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   std::string line;
   double ms = 0;
   int frames = 0;
-  QJsonArray frame_ms;
+  QJsonArray frame_ms, temporal;
+  const auto pts_file = TestPaths::env("ONNX_TEST_POSE_BENCH_PTS");
+  std::ifstream pts{pts_file};
   while(std::getline(in, line))
   {
     std::istringstream ls{line};
@@ -245,6 +253,12 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
     if(!sequence)
       for(int k = 0; k < 2; k++)
         feed(node, blank);
+    if (!pts_file.empty())
+    {
+      double seconds{};
+      REQUIRE(bool(pts >> seconds));
+      node.inputs.frame_pts.value = seconds;
+    }
     for(int k = 0; k < repeat; k++)
     {
       const auto t0 = std::chrono::steady_clock::now();
@@ -257,6 +271,19 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
         ms += t;
     }
     frames++;
+    if (node.inputs.temporal_method.value != Onnx::Temporal::Method::Off)
+    {
+      QJsonArray data;
+      for (auto v : node.outputs.temporal_geometry.value)
+        data.append(v);
+      temporal.append(
+          QJsonObject{
+              {"frame", id},
+              {"time", node.outputs.temporal_time.value},
+              {"age_ms", node.outputs.temporal_age.value},
+              {"interval_ms", node.outputs.frame_interval.value},
+              {"geometry", data}});
+    }
 
     std::vector<OnnxModels::DetectedPose> poses = node.outputs.poses.value;
     // Single-instance workflows only fill the detection outlet.
@@ -297,6 +324,8 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   }
   QJsonObject doc;
   doc["results"] = results;
+  if (!temporal.empty())
+    doc["temporal"] = temporal;
   doc["ms_per_frame"] = frames ? ms / frames : 0.;
   doc["frame_ms"] = frame_ms;
   QFile out{QString::fromStdString(out_path)};

@@ -1,17 +1,17 @@
 #pragma once
-#include <OnnxModels/ModelLoader.hpp>
-#include <OnnxModels/Utils.hpp>
-
 #include <Onnx/helpers/Detection.hpp>
 #include <Onnx/helpers/MeshOps.hpp>
 #include <Onnx/helpers/MhrModel.hpp>
 #include <Onnx/helpers/ModelRole.hpp>
-#include <Onnx/helpers/OnnxBase.hpp>
 #include <Onnx/helpers/OneEuro.hpp>
+#include <Onnx/helpers/OnnxBase.hpp>
 #include <Onnx/helpers/PoseTracker.hpp>
 #include <Onnx/helpers/ROI.hpp>
 #include <Onnx/helpers/SkeletonFormats.hpp>
-
+#include <Onnx/helpers/TimedLandmarks.hpp>
+#include <OnnxModels/ModelLoader.hpp>
+#include <OnnxModels/Utils.hpp>
+#include <cmath>
 #include <halp/controls.hpp>
 #include <halp/file_port.hpp>
 #include <halp/geometry.hpp>
@@ -20,14 +20,12 @@
 #include <halp/texture.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <vector>
-
 
 namespace Onnx
 {
@@ -581,6 +579,29 @@ public:
           "as a multiple of their default size.");
     } line_width;
 
+    // Appended: do not move the preset indices of the existing controls.
+    struct : halp::enum_t<Onnx::Temporal::Method, "Temporal Estimator">
+    {
+      halp_meta(
+          description,
+          "Optional native joint outlet only. Preview, Geometry, One Euro and "
+          "tracking stay live.");
+    } temporal_method;
+    struct : halp::hslider_f32<"Lookahead (ms)", halp::range{0., 50., 0.}>
+    {
+      halp_meta(
+          description,
+          "Maximum future evidence for the temporal outlet, not a delay added "
+          "to inference.");
+    } lookahead;
+    struct : halp::val_port<"Frame PTS (s)", std::optional<double>>
+    {
+      halp_meta(
+          description,
+          "Optional source timestamp in seconds paired with this texture. "
+          "Otherwise measure changed-texture arrival time.");
+    } frame_pts;
+
   } inputs;
 
   struct
@@ -625,6 +646,11 @@ public:
       halp_meta(name, "Count");
       int value{}; // number of live tracked instances this frame
     } count;
+
+    halp::val_port<"Temporal Geometry", std::vector<float>> temporal_geometry;
+    halp::val_port<"Frame Interval (ms)", float> frame_interval;
+    halp::val_port<"Temporal Age (ms)", float> temporal_age;
+    halp::val_port<"Temporal Time (s)", double> temporal_time;
   } outputs;
 
   // Inspector layout: group the controls into meaningful tabs.
@@ -709,6 +735,8 @@ public:
       halp_meta(layout, halp::layouts::vbox)
       halp::item<&ins::smoothing> smoothing;
       halp::item<&ins::smoothing_amount> smoothing_amount;
+      halp::item<&ins::temporal_method> temporal_method;
+      halp::item<&ins::lookahead> lookahead;
     } smoothing_tab;
 
     // Preview: everything that only changes the "Out" image (what is drawn and
@@ -752,6 +780,8 @@ public:
   } worker;
 
 private:
+  Onnx::Temporal::History<PoseKeypoint> m_temporal;
+  void processFrame(double time, bool source_time);
   // --- Two-stage building blocks ---
   // Stage 1: run the detector on the full frame (and on the Detector Tiles),
   // return detections in image-normalized [0,1] coordinates (letterbox
