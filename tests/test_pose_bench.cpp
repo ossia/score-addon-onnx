@@ -36,6 +36,15 @@
 #include <sstream>
 #include <string>
 
+// Replay simulated arrivals without sleeping or exposing a clock inlet in score.
+namespace OnnxModels
+{
+struct PoseDetectorReplay
+{
+  static void arrive(PoseDetector& node, double time) { node.onFreshFrame(time); }
+};
+}
+
 namespace
 {
 std::string libraryPath(QString v, const QString& root)
@@ -146,14 +155,15 @@ void applyPreset(
   }
 }
 
-void feed(OnnxModels::PoseDetector& node, const QImage& img)
+void feed(OnnxModels::PoseDetector& node, const QImage& img, std::optional<double> arrival = {})
 {
   auto& t = node.inputs.image.texture;
   t.bytes = const_cast<unsigned char*>(img.constBits());
   t.width = img.width();
   t.height = img.height();
   t.changed = true;
-  node();
+  if(arrival) OnnxModels::PoseDetectorReplay::arrive(node, *arrival);
+  else node();
 }
 
 QJsonArray points(const std::vector<OnnxModels::PoseKeypoint>& kps, int w, int h)
@@ -253,16 +263,17 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
     if(!sequence)
       for(int k = 0; k < 2; k++)
         feed(node, blank);
+    std::optional<double> arrival;
     if (!pts_file.empty())
     {
       double seconds{};
       REQUIRE(bool(pts >> seconds));
-      node.inputs.frame_pts.value = seconds;
+      arrival = seconds;
     }
     for(int k = 0; k < repeat; k++)
     {
       const auto t0 = std::chrono::steady_clock::now();
-      feed(node, img);
+      feed(node, img, arrival);
       const double t
           = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                 .count();

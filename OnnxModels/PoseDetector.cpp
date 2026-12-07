@@ -519,7 +519,6 @@ void PoseDetector::runSpikePose(SpikePoseStream& s, const Onnx::ImageView& src, 
 }
 
 void PoseDetector::operator()()
-try
 {
   if(!available)
     return;
@@ -530,32 +529,26 @@ try
   if(!in_tex.bytes)
     return;
 
-  // This CPU texture has no capture timestamp. Measure entry (not inference
-  // completion) unless the graph supplies a distinct source PTS for each frame.
-  const bool active
-      = inputs.temporal_method.value != Onnx::Temporal::Method::Off;
-  const auto pts = inputs.frame_pts.value;
-  const bool source_time = pts && *pts >= 0. && !ossia::safe_isnan(*pts)
-                           && !ossia::safe_isinf(*pts);
+  // Treat each changed texture as fresh. Timestamp its arrival before inference;
+  // neither a nominal camera fps nor image content is a frame clock.
   double time = 0.;
-  if (active)
+  if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
   {
-    if (source_time)
-      time = *pts;
-    else
-    {
-      // A relative epoch also preserves sub-frame precision when a downstream
-      // score value is represented as float seconds.
-      using Clock = std::chrono::steady_clock;
-      static const auto origin = Clock::now();
-      time = std::chrono::duration<double>(Clock::now() - origin).count();
-    }
+    using Clock = std::chrono::steady_clock;
+    static const auto origin = Clock::now();
+    time = std::chrono::duration<double>(Clock::now() - origin).count();
   }
+  onFreshFrame(time);
+}
+
+void PoseDetector::onFreshFrame(double time)
+try
+{
   outputs.temporal_geometry.value.clear();
   outputs.temporal_age.value = outputs.frame_interval.value = 0.f;
   outputs.temporal_time.value = -1.;
-  processFrame(time, source_time);
-  if (active)
+  processFrame(time);
+  if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
   {
     const double target = m_temporal.emit(
         std::clamp(double(inputs.lookahead.value), 0., 50.) * .001,
@@ -579,7 +572,7 @@ catch (...)
   failures.failed(name(), inputs.model.file.filename, "unknown error");
 }
 
-void PoseDetector::processFrame(double time, bool source_time)
+void PoseDetector::processFrame(double time)
 {
   auto& in_tex = inputs.image.texture;
   // Parse the custom class-names file once, when it changes (the file_port
@@ -659,8 +652,7 @@ void PoseDetector::processFrame(double time, bool source_time)
                                      inputs.temporal_method.value,
                                      in_tex.width,
                                      in_tex.height,
-                                     inputs.track_ids.value,
-                                     source_time);
+                                     inputs.track_ids.value);
 
   Onnx::ImageView src{
       reinterpret_cast<const uint8_t*>(in_tex.bytes), in_tex.width,

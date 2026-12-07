@@ -153,23 +153,21 @@ class History
   };
   std::array<Frame, capacity> ring;
   int start{}, count{}, width{}, height{};
-  bool ids{}, external{};
+  bool ids{};
   Method mode{};
   Frame& frame(int i) { return ring[(start + i) % capacity]; }
 
 public:
   void reset() { count = start = 0; }
   double
-  begin(double seconds, Method m, int w, int h, bool track, bool sourceTime)
+  begin(double seconds, Method m, int w, int h, bool track)
   {
-    if (mode != m || width != w || height != h || ids != track
-        || external != sourceTime)
+    if (mode != m || width != w || height != h || ids != track)
       reset();
     mode = m;
     width = w;
     height = h;
     ids = track;
-    external = sourceTime;
     if (m == Method::Off)
     {
       reset();
