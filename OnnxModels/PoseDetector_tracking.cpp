@@ -113,15 +113,13 @@ void PoseDetector::resetSmoothers()
 {
   m_smoother.reset();
   m_world_smoother.reset();
+  m_prev_detail_kps.clear();
   m_trans_smoother.reset();
   m_params_smoother.reset();
   m_offset_smoother.reset();
-  // The confidence-weighted hold below blends toward this; a stale pose from
-  // before a loss / another model must not leak into the next acquisition.
-  m_prev_smoothed_kps.clear();
 }
 
-void PoseDetector::smooth3D(DetectedPose& pose)
+void PoseDetector::smooth3D(DetectedPose& pose, bool weight_world_visibility)
 {
   const Smoothing3D p3
       = smoothing3D(inputs.smoothing_amount.value, m_params_beta);
@@ -129,7 +127,10 @@ void PoseDetector::smooth3D(DetectedPose& pose)
   if(!pose.world.empty())
   {
     m_world_smoother.configure(p3.world_min_cutoff, p3.world_beta);
-    Onnx::smoothXYZ(m_world_smoother, std::span<PoseKeypoint>(pose.world), dt);
+    Onnx::smoothXYZ(m_world_smoother, std::span<PoseKeypoint>(pose.world), dt,
+                    [weight_world_visibility](const PoseKeypoint& k) {
+                      return weight_world_visibility ? Onnx::landmarkTrust(k.confidence) : 1.f;
+                    });
   }
   if(!pose.translation.empty())
   {
@@ -155,7 +156,7 @@ void PoseDetector::smooth3D(DetectedPose& pose)
   }
 }
 
-void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold)
+void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold, bool weight_world_visibility)
 {
   m_lost_frames = 0; // we have a pose this frame
   if(!inputs.smoothing.value)
@@ -166,7 +167,7 @@ void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold)
     resetSmoothers();
     return;
   }
-  smooth3D(pose); // metric 3D payload: its own real-unit filters
+  smooth3D(pose, weight_world_visibility); // metric 3D payload: its own real-unit filters
   if(pose.keypoints.empty())
     return;
   const float amt
@@ -194,40 +195,40 @@ void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold)
   // scale; revisit once per-track IDs (ByteTrack) provide one.
   m_smoother.configure(min_cutoff, beta);
   m_smoother.ensure(pose.keypoints.size() * 3);
-  const bool have_prev
-      = m_prev_smoothed_kps.size() == pose.keypoints.size();
+  const bool detail = detailLandmarks(m_landmark_role);
+  const bool have_prev = detail && m_prev_detail_kps.size() == pose.keypoints.size();
   for(size_t i = 0; i < pose.keypoints.size(); ++i)
   {
     auto& k = pose.keypoints[i];
-    // A single NaN/Inf from an untrusted model must not enter the One-Euro
-    // state: x_prev would stay NaN forever (the multi-instance path sanitizes
-    // in emitInstances; this is the single-instance equivalent). Leave the
-    // raw value and this joint's filter state untouched.
-    if(!finitef(k.x) || !finitef(k.y) || !finitef(k.z))
-      continue;
-    k.x = m_smoother.f[i * 3 + 0].filter(k.x, 1.0f);
-    k.y = m_smoother.f[i * 3 + 1].filter(k.y, 1.0f);
-    k.z = m_smoother.f[i * 3 + 2].filter(k.z, 1.0f);
-
-    // Confidence-weighted hold: a LOW-confidence joint (e.g. the face/hand
-    // points of a wholebody-133 model on a distant person) is unreliable and
-    // its SimCC peak hops around, producing the "ultra fast jumping" the One-
-    // Euro can't tame (its velocity term opens the cutoff on a teleport). Blend
-    // toward the previous smoothed position by (1 - confidence), so an unsure
-    // joint sticks and a confident one tracks freely.
-    if(have_prev && conf_hold)
+    if(detail)
     {
-      const float w = std::clamp(k.confidence, 0.f, 1.f); // trust = confidence
-      const auto& pk = m_prev_smoothed_kps[i];
-      if(finitef(pk.x) && finitef(pk.y))
+      // Keep the established hand/face response, including instance-wide
+      // presence scores. Hand tracking feeds these coordinates back into its ROI.
+      if(!finitef(k.x) || !finitef(k.y) || !finitef(k.z))
+        continue;
+      k.x = m_smoother.f[i * 3].filter(k.x, 1.f);
+      k.y = m_smoother.f[i * 3 + 1].filter(k.y, 1.f);
+      k.z = m_smoother.f[i * 3 + 2].filter(k.z, 1.f);
+      if(have_prev)
       {
-        k.x = w * k.x + (1.f - w) * pk.x;
-        k.y = w * k.y + (1.f - w) * pk.y;
-        k.z = w * k.z + (1.f - w) * pk.z;
+        const float w = std::clamp(k.confidence, 0.f, 1.f);
+        const auto& prev = m_prev_detail_kps[i];
+        if(finitef(prev.x) && finitef(prev.y))
+        {
+          k.x = w * k.x + (1.f - w) * prev.x;
+          k.y = w * k.y + (1.f - w) * prev.y;
+          k.z = w * k.z + (1.f - w) * prev.z;
+        }
       }
+      continue;
     }
+    const float trust = conf_hold ? Onnx::landmarkTrust(k.confidence) : 1.f;
+    k.x = Onnx::filterLandmark(m_smoother.f[i * 3], k.x, trust);
+    k.y = Onnx::filterLandmark(m_smoother.f[i * 3 + 1], k.y, trust);
+    k.z = Onnx::filterLandmark(m_smoother.f[i * 3 + 2], k.z, trust);
   }
-  m_prev_smoothed_kps = pose.keypoints;
+  if(detail)
+    m_prev_detail_kps = pose.keypoints;
 }
 
 // ROI rect derived from the previous frame's landmarks (MediaPipe tracking
@@ -638,6 +639,11 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     // The tracker owns per-id One-Euro smoothing (no cross-identity bleed).
     Onnx::Track::Config cfg = m_tracker.config();
     cfg.smooth = inputs.smoothing.value;
+    cfg.weight_world_visibility = draw == PoseWorkflow::BlazePose;
+    cfg.weight_joint_scores = !detailLandmarks(m_landmark_role)
+                              && draw != PoseWorkflow::InstantHMR
+                              && draw != PoseWorkflow::MediaPipeHands
+                              && draw != PoseWorkflow::FaceMesh;
     if(inputs.smoothing.value)
     {
       const float amt = std::clamp(

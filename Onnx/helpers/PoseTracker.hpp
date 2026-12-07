@@ -96,6 +96,8 @@ struct Config
   bool use_oks = true;
   bool use_dir = true;      // OC-SORT OCM term
   bool smooth = true;
+  bool weight_joint_scores = false; // only for heads with per-joint reliability
+  bool weight_world_visibility = false; // BlazePose: per-joint visibility, not a box score
   float smooth_min_cutoff = 1.0f;
   float smooth_beta = 0.3f;
   // 3D payload smoothing (Detection::world / translation / params), in REAL
@@ -753,7 +755,10 @@ private:
       if(_cfg.smooth)
       {
         t.world_smoother.configure(_cfg.world_min_cutoff, _cfg.world_beta);
-        smoothXYZ(t.world_smoother, std::span<Keypoint>(t.world_smooth), dt);
+        smoothXYZ(t.world_smoother, std::span<Keypoint>(t.world_smooth), dt,
+                  [this](const Keypoint& k) {
+                    return _cfg.weight_world_visibility ? landmarkTrust(k.score) : 1.f;
+                  });
       }
       else
         t.world_smoother.reset(); // re-enabling starts clean, not from stale state
@@ -839,6 +844,30 @@ private:
     }
   }
 
+  void updateLandmarks(Tracklet& t, const Detection& d)
+  {
+    // per-track One-Euro on the observed keypoints
+    if(_cfg.smooth && !d.keypoints.empty())
+    {
+      t.smoother.configure(_cfg.smooth_min_cutoff, _cfg.smooth_beta);
+      t.smoother.ensure(d.keypoints.size() * 2);
+      t.kpts_smooth.resize(d.keypoints.size());
+      for(size_t i = 0; i < d.keypoints.size(); ++i)
+      {
+        const float trust = _cfg.weight_joint_scores ? landmarkTrust(d.keypoints[i].score) : 1.f;
+        t.kpts_smooth[i].x = filterLandmark(t.smoother.f[2 * i], d.keypoints[i].x, trust);
+        t.kpts_smooth[i].y = filterLandmark(t.smoother.f[2 * i + 1], d.keypoints[i].y, trust);
+        t.kpts_smooth[i].z = d.keypoints[i].z;
+        t.kpts_smooth[i].score = d.keypoints[i].score;
+      }
+    }
+    else
+    {
+      t.smoother.reset();
+      t.kpts_smooth = d.keypoints;
+    }
+  }
+
   void updateTrack(Tracklet& t, const Detection& d)
   {
     // OC-SORT velocity re-seed (ORU spirit): if the track was lost for a gap,
@@ -864,25 +893,7 @@ private:
     t.score = d.score;
     t.kpts = d.keypoints;
 
-    // per-track One-Euro on the observed keypoints
-    if(_cfg.smooth && !d.keypoints.empty())
-    {
-      t.smoother.configure(_cfg.smooth_min_cutoff, _cfg.smooth_beta);
-      t.smoother.ensure(d.keypoints.size() * 2);
-      t.kpts_smooth.resize(d.keypoints.size());
-      for(size_t i = 0; i < d.keypoints.size(); ++i)
-      {
-        t.kpts_smooth[i].x = t.smoother.f[2 * i + 0].filter(d.keypoints[i].x, 1.f);
-        t.kpts_smooth[i].y = t.smoother.f[2 * i + 1].filter(d.keypoints[i].y, 1.f);
-        t.kpts_smooth[i].z = d.keypoints[i].z;
-        t.kpts_smooth[i].score = d.keypoints[i].score;
-      }
-    }
-    else
-    {
-      t.kpts_smooth = d.keypoints;
-    }
-
+    updateLandmarks(t, d);
     updatePayload(t, d);
 
     // EMA the per-track appearance embedding (kept L2-normalized).
@@ -984,7 +995,10 @@ private:
     _kf.initiate(boxToXyah(d.box), t.mean, t.cov);
     t.last_obs = d.box;
     t.kpts = d.keypoints;
-    t.kpts_smooth = d.keypoints;
+    if(_cfg.weight_joint_scores)
+      updateLandmarks(t, d);
+    else
+      t.kpts_smooth = d.keypoints; // start the filter on the first matched update
     updatePayload(t, d); // fresh filters: the first sample passes through
     t.embedding = d.embedding;
     t.score = d.score;

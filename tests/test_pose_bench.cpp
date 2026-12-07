@@ -12,6 +12,7 @@
 //   ONNX_TEST_POSE_BENCH_REPEAT  frames per image (default 1): the output of
 //                                the last, so tracked ROIs come into play;
 //                                every frame is timed ("frame_ms")
+//   ONNX_TEST_POSE_BENCH_WORLD  "1": export metric xyzw (w = confidence), check single geometry
 //   ONNX_TEST_POSE_BENCH_SEQUENCE  "1": the images are the frames of one video,
 //                                  each image's output recorded
 // Each image is an independent frame: the node forgets it before the next
@@ -185,6 +186,9 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   OnnxModels::PoseDetector node;
   File lm, det;
   applyPreset(node, preset, root, lm, det);
+  const bool world = TestPaths::env("ONNX_TEST_POSE_BENCH_WORLD") == "1";
+  if(world)
+    node.inputs.data_format.value = OnnxModels::KeypointOutputFormat::WorldXYZConfidence;
   if(TestPaths::env("ONNX_TEST_POSE_BENCH_MULTI") == "1")
     node.inputs.track_ids.value = true;
   if(auto sk = TestPaths::env("ONNX_TEST_POSE_BENCH_SKELETON"); !sk.empty())
@@ -262,12 +266,29 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
       if(node.outputs.detection.value)
         poses.push_back(*node.outputs.detection.value);
     }
+    if(world && !node.inputs.track_ids.value && poses.empty())
+      REQUIRE(node.outputs.geometry.value.empty());
     const int w = img.width(), h = img.height();
     for(const auto& p : poses)
     {
       QJsonObject r;
       r["image_id"] = id;
       r["keypoints"] = points(p.keypoints, w, h);
+      if(world)
+      {
+        QJsonArray a;
+        for(const auto& k : p.world)
+          for(float v : {k.x, k.y, k.z, k.confidence})
+            a.append(v);
+        if(!node.inputs.track_ids.value)
+        {
+          const auto& g = node.outputs.geometry.value;
+          REQUIRE(g.size() == size_t(a.size()));
+          REQUIRE(std::equal(g.begin(), g.end(), a.begin(),
+                             [](float v, QJsonValue q) { return v == q.toDouble(); }));
+        }
+        r["world"] = a;
+      }
       r["score"] = p.mean_confidence;
       r["bbox"] = QJsonArray{p.box.x * w, p.box.y * h, p.box.w * w, p.box.h * h};
       r["track_id"] = p.track_id;

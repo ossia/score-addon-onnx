@@ -1,4 +1,5 @@
 #include "PoseDetector_internal.hpp"
+#include "SpikePoseStream.hpp"
 
 #include <OnnxModels/JobPool.hpp>
 
@@ -62,6 +63,8 @@ static Onnx::ModelRole classifyModel(Onnx::OnnxRunContext& ctx)
   auto role = Onnx::classify(io);
   if(role.kind == Onnx::ModelKind::Unknown && probeOutputShapes(ctx, io))
     role = Onnx::classify(io);
+  role.cigpose = role.kind == Onnx::ModelKind::SimccPose
+                          && !ctx.metadataValue("cigpose_meta").empty();
   return role;
 }
 
@@ -246,6 +249,9 @@ void PoseDetector::syncModel(
 
 void PoseDetector::resetTracking()
 {
+  if(const auto& m = m_landmark_models.model(); m && m->spike)
+    m->spike->fresh = true;
+  m_have_prev_roi = false;
   m_tracking = false;
   m_last_keypoints.clear();
   m_roi_smoother.reset();
@@ -312,7 +318,23 @@ std::shared_ptr<const PoseModel> makeRoleModel(const ModelFile& f)
 {
   auto m = std::make_shared<PoseModel>();
   m->ctx = Onnx::loadRunContext(f.path);
-  m->role = classifyModel(*m->ctx);
+  if(m->ctx->metadataValue("score.pose.stream") == "spikepose.mam-v2.1")
+  {
+    // Identify this export by its metadata, never its filename. Only on
+    // CUDA reopen it with the validated convolution algorithm, on the load
+    // worker and without keeping both sessions alive. TF32 off alone is not
+    // enough: HEURISTIC and EXHAUSTIVE both change integer spike decisions.
+    if(m->ctx->provider == "cuda")
+    {
+      m->ctx.reset();
+      m->ctx = Onnx::loadRunContext(f.path, {.tf32 = false, .default_conv_algo = true});
+    }
+    m->spike = std::make_shared<SpikePoseStream>(m->ctx->readModelSpec());
+    m->role = {Onnx::ModelKind::HeatmapPose, Onnx::ModelStage::Landmark,
+               Onnx::ModelDomain::Body, false, 256, 256, 16, 3};
+  }
+  else
+    m->role = classifyModel(*m->ctx);
   (void)m->ctx->metadata();
   return m;
 }
@@ -420,6 +442,80 @@ void PoseDetector::passthrough(const Onnx::ImageView& src)
   }
 }
 
+// The reference evaluates one performer in a tube crop. With a camera feed,
+// either frame that performer yourself or supply a person detector. Never
+// thread one person's MAM state into a second simultaneous detection.
+void PoseDetector::runSpikePose(SpikePoseStream& s, const Onnx::ImageView& src, bool detect)
+{
+  const int side = s.side;
+  const float w = src.w, h = src.h;
+  if(inputs.track_ids.value)
+  {
+    s.fresh = true;
+    failures.failed(name(), inputs.model.file.filename, "SpikePose: disable Track IDs (single performer)");
+    passthrough(src);
+    return;
+  }
+  Onnx::ROI::Rect r{0.5f * w, 0.5f * h, w, h, 0.f};
+  if(detect)
+  {
+    const auto boxes = runDetector(m_detector_role, src, Onnx::ModelDomain::Body,
+                                   detectorClass(), nullptr, detThreshold());
+    if(boxes.size() != 1)
+    {
+      s.fresh = true;
+      passthrough(src);
+      return;
+    }
+    const auto& d = boxes.front();
+    const float size = 1.5f * std::max(d.w * w, d.h * h);
+    r = {d.xc * w, d.yc * h, size, size, 0.f};
+    if(!finitef(r.cx) || !finitef(r.cy) || !finitef(size) || size > 4.f * std::max(w, h)
+       || !rectValid(r, src.w, src.h))
+    {
+      s.fresh = true;
+      passthrough(src);
+      return;
+    }
+  }
+  if(s.width != src.w || s.height != src.h || !rectPlausible(r, m_prev_roi))
+    s.fresh = true;
+  if(s.fresh)
+    resetSmoothers();
+  s.width = src.w;
+  s.height = src.h;
+  m_prev_roi = r;
+  // Upstream quantize_person_bbox + cv2.resize: clip the box to the
+  // frame, then interpolate pixel centres, clamping at the crop's edges.
+  const int x = std::clamp(int(std::floor(r.cx - r.w * 0.5f)), 0, src.w - 1);
+  const int y = std::clamp(int(std::floor(r.cy - r.h * 0.5f)), 0, src.h - 1);
+  const int cw = std::clamp(int(std::ceil(r.cx + r.w * 0.5f)), x + 1, src.w) - x;
+  const int ch = std::clamp(int(std::ceil(r.cy + r.h * 0.5f)), y + 1, src.h) - y;
+  const Onnx::ImageView crop{src.data + y * src.rowBytes() + x * src.channels,
+                             cw, ch, src.channels, src.rowBytes()};
+  const float sx = float(cw) / side, sy = float(ch) / side;
+  const Onnx::Affine sample{sx, 0.f, (sx - 1.f) * 0.5f, 0.f, sy, (sy - 1.f) * 0.5f};
+  constexpr float mean[]{123.675f, 116.28f, 103.53f};
+  constexpr float inv[]{1.f / 58.395f, 1.f / 57.12f, 1.f / 57.375f};
+  Onnx::sampleAffineToTensor(Onnx::TensorLayout::NchwRgb, crop, sample, side, side,
+                             mean, inv, s.in[0].GetTensorMutableData<float>());
+  s.step(*ctx);
+  const auto* data = s.out[0].GetTensorData<float>();
+  m_kp_scratch.resize(s.joints);
+  float sum{};
+  for(int i = 0; i < s.joints; ++i, data += 3)
+  {
+    const float conf = std::clamp(data[2], 0.f, 1.f);
+    m_kp_scratch[i] = {(sx * data[0] + x) / w, (sy * data[1] + y) / h, 0.f, conf};
+    sum += conf;
+  }
+  m_world_scratch.clear();
+  m_trans_scratch.clear();
+  m_params_scratch.clear();
+  m_offset_scratch.clear();
+  publishLandmark(m_landmark_role, PoseWorkflow::ViTPose, src, sum / s.joints, -1, true);
+}
+
 void PoseDetector::operator()()
 try
 {
@@ -506,6 +602,12 @@ try
   if(box_only)
   {
     runBoxDetection(m_detector_role, src);
+    return;
+  }
+
+  if(auto& stream = m_landmark_models.model()->spike)
+  {
+    runSpikePose(*stream, src, have_det);
     return;
   }
 

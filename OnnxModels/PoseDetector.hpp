@@ -194,6 +194,7 @@ enum class KeypointOutputFormat
   // The unique vertices, 3 floats each (the topology is fixed per LOD: the
   // faces index them in the Body Model file's order).
   MeshVertices,
+  WorldXYZConfidence, // Fixed (metric x, y, z, confidence) for every world joint.
   // No triangles + smooth normals format: score's mesh objects recompute
   // normals from the soup.
 };
@@ -222,9 +223,11 @@ enum class MeshSpace
 };
 
 // The model of one of the ONNX ports, built on the worker.
+struct SpikePoseStream;
 struct PoseModel
 {
   std::shared_ptr<Onnx::OnnxRunContext> ctx;
+  std::shared_ptr<SpikePoseStream> spike; // optional per-node recurrent tensors
   Onnx::ModelRole role; // Landmark and Detection models
   Onnx::ReidSpec reid;  // Re-identification model
 };
@@ -298,7 +301,8 @@ public:
           "arrays, bone lines, the detection bounding box (XYWH / X1Y1X2Y2, "
           "normalized [0,1]), Flattened — the full per-instance record "
           "(ids + box + keypoints) — or, for 3D models, World XYZ (metres, "
-          "hip-origin), Camera XYZ (metres, camera space: world + the model's "
+          "hip-origin), World XYZ Confidence (one xyzw per joint; w is confidence, "
+          "no filtering or screen fallback), Camera XYZ (metres, camera space: world + the model's "
           "camera translation) and Body Params (the body model's rig origin in "
           "camera space, then the parametric body parameters: a mesh evaluated "
           "from them lands at mesh + origin), and with a Body Model file the body mesh (triangle "
@@ -832,6 +836,7 @@ private:
   void runYOLOPose(const Onnx::ImageView& src, const Onnx::Affine& M);
 
   // Single-stage RTMO on the full frame (dets + keypoints, NMS-free).
+  void runSpikePose(SpikePoseStream&, const Onnx::ImageView& src, bool detect);
   void runRTMO(const Onnx::ImageView& src);
 
   // Detection-only: run the Detection Model, emit boxes as keypoint-less poses
@@ -909,13 +914,13 @@ private:
 
   // Temporal One-Euro smoothing of the detected keypoints (in place), and of
   // the 3D payload (world / translation / body_params, via smooth3D).
-  // conf_hold: also blend each joint toward its previous position by (1 -
-  // confidence). Off for models whose confidence is one instance-wide score
+  // conf_hold: discount weak joint measurements before filtering. Off for models whose confidence is one instance-wide score
   // (InstantHMR: the detector's), where it would only be a uniform extra lag.
-  void applySmoothing(DetectedPose& pose, bool conf_hold = true);
+  void applySmoothing(DetectedPose& pose, bool conf_hold = true,
+                      bool weight_world_visibility = false);
   // Single-instance One-Euro of the 3D payload in metres/radians (see
   // smoothing3D); the multi-instance path smooths per track id instead.
-  void smooth3D(DetectedPose& pose);
+  void smooth3D(DetectedPose& pose, bool weight_world_visibility);
   // Drop the single-instance temporal filter state (2D + 3D), e.g. on a model
   // change or a sustained loss. Alloc-free: the vectors keep their capacity.
   void resetSmoothers();
@@ -1020,6 +1025,8 @@ private:
   Onnx::ModelRole m_landmark_role;
   Onnx::ModelRole m_detector_role;
   Onnx::PoseSmoother m_smoother;
+  // Prior published native sample for the historical face/hand confidence blend.
+  std::vector<PoseKeypoint> m_prev_detail_kps;
   // Single-instance 3D payload smoothers (the tracker owns the per-id ones).
   Onnx::PoseSmoother m_world_smoother;  // 3 filters per world joint
   Onnx::PoseSmoother m_trans_smoother;  // translation (3)
@@ -1053,9 +1060,6 @@ private:
   // tracking-ROI loop indexes NATIVE joint ids (e.g. BlazePose hips 23/24), so
   // it must not see keypoints that finalizeSingle() remapped to another layout.
   std::vector<PoseKeypoint> m_native_keypoints;
-  // Previous frame's smoothed keypoints (single-instance), for the
-  // confidence-weighted hold that tames low-confidence joint teleports.
-  std::vector<PoseKeypoint> m_prev_smoothed_kps;
   int m_lost_frames{0};                 // consecutive frames without a pose
   Onnx::ROI::Rect m_prev_roi{};         // last smoothed ROI (plausibility check)
   bool m_have_prev_roi{false};

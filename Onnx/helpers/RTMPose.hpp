@@ -77,6 +77,7 @@ struct PoseResult
 // RTMPose configuration
 struct Config
 {
+  bool peak_score = false;
   int num_keypoints = COCO_NUM_KEYPOINTS;
   int input_width = 192;
   int input_height = 256;
@@ -101,7 +102,7 @@ inline std::vector<Keypoint> decode(
     int bins_y,
     int input_width,
     int input_height,
-    float split_ratio = 2.0f)
+    float split_ratio = 2.0f, bool peak_score = false)
 {
   // Degenerate shapes (e.g. a dynamic dim that didn't resolve) must not allocate
   // a huge/negative vector or index out of bounds.
@@ -150,6 +151,13 @@ inline std::vector<Keypoint> decode(
 
     // Confidence from sigmoid of max logits
     // Use geometric mean of x and y confidences
+    if(peak_score)
+    {
+      // CIGPose / MMPose get_simcc_maximum. A flat zero response
+      // means no evidence, not sigmoid(0) = 50% confidence.
+      keypoints[k].confidence = std::clamp(std::min(max_val_x, max_val_y), 0.f, 1.f);
+      continue;
+    }
     float conf_x = 1.0f / (1.0f + std::exp(-max_val_x));
     float conf_y = 1.0f / (1.0f + std::exp(-max_val_y));
     keypoints[k].confidence = std::sqrt(conf_x * conf_y);
@@ -293,7 +301,7 @@ inline bool processOutput(
         config.simcc_bins_y,
         config.input_width,
         config.input_height,
-        config.split_ratio);
+        config.split_ratio, config.peak_score);
 
     // RTMW3D: a third simcc_z [1, K, bins_z] head carrying root-relative
     // depth. Decode validated against the real rtmw3d-l export + the rtmlib
