@@ -12,7 +12,8 @@ namespace OnnxModels
 struct SpikePoseStream
 {
   static constexpr int side = 256, joints = 16;
-  std::array<Ort::Value, 3> in{nullptr, nullptr, nullptr}, out{nullptr, nullptr, nullptr};
+  std::array<Ort::Value, 3> in{Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr}},
+      out{Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr}};
   bool fresh = true;
   int width{}, height{};
 
