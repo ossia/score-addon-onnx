@@ -876,7 +876,7 @@ void PoseDetector::drawSkeleton(
   outputs.image.texture.changed = true;
 }
 
-void PoseDetector::drawAllSkeletons(PoseWorkflow workflow)
+void PoseDetector::drawAllSkeletons(PoseWorkflow workflow, int primary)
 {
   ONNX_PROF_SCOPE(Draw);
   auto& in_tex = inputs.image.texture;
@@ -889,12 +889,19 @@ void PoseDetector::drawAllSkeletons(PoseWorkflow workflow)
   fillCanvas(
       dst, reinterpret_cast<const unsigned char*>(in_tex.bytes), w, h,
       skeleton_only);
-  drawMeshes(dst, w, h, m_inst_mesh);
+  const bool only = inputs.preview_primary.value;
+  if(!only)
+    drawMeshes(dst, w, h, m_inst_mesh);
+  else if(primary >= 0)
+    drawMeshes(dst, w, h, std::span<const int>(&m_inst_mesh[primary], 1));
   {
     Overlay ov(dst, w, h);
     ov.scale = inputs.line_width.value;
-    for(const auto& pose : m_instances)
-      drawOnePose(ov, pose, workflow, w, h);
+    if(!only)
+      for(const auto& pose : m_instances)
+        drawOnePose(ov, pose, workflow, w, h);
+    else if(primary >= 0)
+      drawOnePose(ov, m_instances[primary], workflow, w, h);
   }
   outputs.image.texture.changed = true;
 }
@@ -1072,6 +1079,13 @@ void PoseDetector::appendGeometry(
         out.push_back(kp.z);
         out.push_back(kp.confidence);
       }
+      break;
+    }
+    case KeypointOutputFormat::XYConfidence:
+    {
+      out.reserve(out.size() + kps.size() * 3);
+      for(const auto& kp : kps)
+        out.insert(out.end(), {kp.x, kp.y, kp.confidence});
       break;
     }
     case KeypointOutputFormat::XYArray:

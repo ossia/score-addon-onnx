@@ -260,6 +260,8 @@ void PoseDetector::resetTracking()
   resetSmoothers(); // 2D + 3D filters and the confidence-hold history
   m_box_smoother.reset();
   m_tracker.reset();
+  m_window_count = 0;
+  m_primary_id = -1;
   m_lost_frames = 0;
   m_frames_since_detect = 0;
   m_last_single_pose.reset();
@@ -438,6 +440,8 @@ void PoseDetector::passthrough(const Onnx::ImageView& src)
     m_roi_smoother.reset();
     m_box_smoother.reset();
     m_tracking = false;
+    m_window_count = 0;
+    m_primary_id = -1;
     m_last_keypoints.clear();
     m_last_single_pose.reset();
     m_hold_frames = 0;
@@ -636,10 +640,24 @@ void PoseDetector::processFrame(double time)
 
   ONNX_PROF_FRAME(); // counts only frames that actually process
 
-  if(wf != m_last_workflow)
+  if(wf != m_last_workflow || m_frame_w != in_tex.width || m_frame_h != in_tex.height
+     || m_was_multi != inputs.track_ids.value)
   {
+    m_frame_w = in_tex.width;
+    m_frame_h = in_tex.height;
+    m_was_multi = inputs.track_ids.value;
     m_last_workflow = wf;
     resetTracking();
+  }
+
+  if(m_was_roi != inputs.track_roi.value || m_orientation != inputs.crop_orientation.value)
+  {
+    m_orientation = inputs.crop_orientation.value;
+    m_was_roi = inputs.track_roi.value;
+    m_window_count = 0;
+    m_have_prev_roi = m_tracking = false;
+    m_roi_smoother.reset();
+    m_frames_since_detect = 0;
   }
 
   // Until the models this frame runs have arrived.
@@ -692,30 +710,30 @@ void PoseDetector::processFrame(double time)
     const int mh = role.input_h > 0 ? role.input_h : 256;
 
     // --- ROI: tracking loop (skip detector) vs fresh detection -------------
-    // The tracking ROI is derived from the model's own output, i.e. a feedback
-    // loop. It is only stable for the MediaPipe-rotated landmark models, which
-    // produce a well-localized rotated ROI (BlazePose/Hand/FaceMesh). For
-    // top-down models (SimCC/heatmap) it is bbox->bbox feedback that jitters,
-    // and MobileFaceNet (fill-the-crop) explodes — those re-detect every frame.
-    const bool can_track
-        = inputs.track_roi.value
-          && (role.kind == Onnx::ModelKind::BlazePoseLandmark
-              || role.kind == Onnx::ModelKind::HandLandmark
-              || role.kind == Onnx::ModelKind::FaceMeshLandmark);
+    const bool bounded = topDownFeedback(role);
+    const bool anchored = bounded && inputs.track_roi.value;
+    const int cadence = std::max(1, int(inputs.detector_cadence.value));
+    const bool can_track = inputs.track_roi.value
+                           && (bounded || role.kind == Onnx::ModelKind::BlazePoseLandmark
+                               || role.kind == Onnx::ModelKind::HandLandmark
+                               || role.kind == Onnx::ModelKind::FaceMeshLandmark);
     // A subject the tracked ROI lost is re-detected on the same frame instead
     // of blanking it: a fast hand or body outruns its previous-frame crop now
     // and then.
-    const bool redetect_on_loss = can_track;
+    bool found = false;
     for(int attempt = 0; attempt < 2; ++attempt)
     {
       Onnx::ROI::Rect rect;
       bool from_tracking = false;
       m_landmark_score = 1.f; // a tracking ROI has no detector score
-      if(attempt == 0 && can_track && m_tracking && !m_last_keypoints.empty())
+      if(attempt == 0 && can_track && m_tracking && (bounded || !m_last_keypoints.empty())
+         && (!bounded || m_frames_since_detect + 1 < cadence))
       {
         // Derive the ROI from last frame's landmarks — no detector this frame.
-        Onnx::ROI::Rect cand = roiRectFromKeypoints(
-            draw, m_last_keypoints, in_tex.width, in_tex.height, mw, mh);
+        auto cand = bounded ? m_windows[0].rect : roiRectFromKeypoints(
+            draw, m_last_keypoints, src.w, src.h, mw, mh);
+        if(bounded)
+          m_landmark_score = m_windows[0].score;
         // Only trust it if it's well-formed and didn't teleport/shrink vs the
         // previous ROI — otherwise re-detect (prevents drift/center-collapse).
         if(rectValid(
@@ -725,10 +743,13 @@ void PoseDetector::processFrame(double time)
         {
           rect = cand;
           from_tracking = true;
+          if(bounded)
+            ++m_frames_since_detect;
         }
       }
       if(!from_tracking)
       {
+        m_frames_since_detect = 0;
         auto dets = runDetector(
             m_detector_role, src, role.domain, detectorClass(), nullptr,
             detThreshold());
@@ -741,7 +762,31 @@ void PoseDetector::processFrame(double time)
           m_last_keypoints.clear();
           return;
         }
+        // A periodic refresh is a correction, not a request to switch faces
+        // or hands when two detector scores cross. Reacquire normally on loss.
+        if(anchored && m_tracking && attempt == 0)
+        {
+          auto best = dets.begin();
+          float overlap = 0.f;
+          for(auto it = dets.begin(); it != dets.end(); ++it)
+          {
+            const float score = roiOverlap(
+                m_windows[0].rect, detectionRect(role, *it, src.w, src.h));
+            if(score > overlap)
+            {
+              overlap = score;
+              best = it;
+            }
+          }
+          if(overlap <= .3f)
+            resetSmoothers();
+          else if(best != dets.begin())
+            std::iter_swap(best, dets.begin());
+        }
         rect = detectionRect(role, dets.front(), in_tex.width, in_tex.height);
+        if(anchored)
+          refreshOrientation(rect, role, m_orientation,
+                             std::span(m_windows).first(m_tracking && attempt == 0 ? 1 : 0));
         if(refinesHandRoi(role, dets.front()))
           rect = refineHandRect(role, src, rect, mw, mh);
         // Models without per-joint confidence (InstantHMR) report the score of
@@ -767,27 +812,42 @@ void PoseDetector::processFrame(double time)
       // and a smoothed ROI trails it out of the crop (the keypoints are still
       // smoothed downstream). The smoother then holds nothing of it: reset, so
       // a later detection starts from its own rect, not from the last one.
-      const bool raw_hand_roi
-          = from_tracking && role.kind == Onnx::ModelKind::HandLandmark;
-      if(raw_hand_roi)
+      const bool raw_roi
+          = anchored || (from_tracking && role.kind == Onnx::ModelKind::HandLandmark);
+      if(raw_roi)
         m_roi_smoother.reset();
       if(from_tracking && m_have_prev_roi && rectClose(rect, m_prev_roi))
         rect = m_prev_roi;
-      else if(!raw_hand_roi)
+      else if(!raw_roi)
         rect = smoothRoi(rect);
+      if(anchored && !hasCropDetail(src, rect))
+      {
+        m_tracking = false;
+        if(from_tracking)
+          continue;
+        holdOrPassthrough(src);
+        return;
+      }
       m_prev_roi = rect;
       m_have_prev_roi = true;
       const Onnx::Affine M = Onnx::ROI::rectToAffine(rect, mw, mh);
-      const bool retry = from_tracking && redetect_on_loss;
-      if(runLandmark(
-             role, draw, src, M, /*track_id=*/-1, /*crop_padded=*/true,
-             /*hold_on_miss=*/!retry)
-         || !retry)
+      found = runLandmark(role, draw, src, M, /*track_id=*/-1, /*crop_padded=*/true,
+                          /*hold_on_miss=*/!from_tracking);
+      if(anchored && found)
+      {
+        auto& window = m_windows[0];
+        if(!from_tracking)
+          window = {rect, {}, m_landmark_score};
+        m_tracking = followLandmarks(
+            window, role, m_kp_scratch, src.w, src.h, !from_tracking, m_orientation);
+        return;
+      }
+      if(found || !from_tracking)
         break;
     }
 
     // --- Tracking gate: keep tracking only if the landmark model is confident
-    if(inputs.track_roi.value && outputs.detection.value
+    if(can_track && !bounded && found && outputs.detection.value
        && outputs.detection.value->mean_confidence
               >= std::max(0.2f, static_cast<float>(inputs.min_confidence)))
     {

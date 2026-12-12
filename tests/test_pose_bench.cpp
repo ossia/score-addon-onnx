@@ -74,6 +74,15 @@ void applyPreset(
     const bool b = v.isBool() ? v.toBool() : v.toDouble() != 0.;
     const int i = v.toInt();
     const float f = v.toDouble();
+    auto readEnum = [&](auto& port) {
+      using E = decltype(port.value);
+      if(!v.isString())
+        port.value = static_cast<E>(i);
+#if AVND_ENUM_REFLECTION_SUPPORTED
+      else if(auto e = avnd::enum_cast<E>(v.toString().toStdString()))
+        port.value = *e;
+#endif
+    };
     switch(idx)
     {
       case 1:
@@ -84,6 +93,12 @@ void applyPreset(
         break;
       case 4:
         in.min_confidence.value = f;
+        break;
+      case 5:
+        in.draw_skeleton.value = b;
+        break;
+      case 6:
+        readEnum(in.data_format);
         break;
       case 7:
         det = {libraryPath(v.toString(), root), {}};
@@ -99,6 +114,12 @@ void applyPreset(
         break;
       case 13:
         in.detector_cadence.value = i;
+        break;
+      case 18:
+        in.draw_boxes.value = b;
+        break;
+      case 20:
+        in.draw_landmarks.value = b;
         break;
       case 19:
         in.detection_class.value = i;
@@ -142,6 +163,21 @@ void applyPreset(
         break;
       case 39:
         in.lookahead.value = f;
+        break;
+      case 40:
+        readEnum(in.primary_selection);
+        break;
+      case 41:
+        in.subject_id.value = i;
+        break;
+      case 42:
+        in.preview_primary.value = b;
+        break;
+      case 43:
+        in.simcc_peaks.value = b;
+        break;
+      case 44:
+        readEnum(in.crop_orientation);
         break;
       case 36:
         [f](auto& ports) {
@@ -311,6 +347,9 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
     {
       QJsonObject r;
       r["image_id"] = id;
+      if(node.inputs.primary_selection.value != OnnxModels::PrimarySelection::Confidence)
+        r["primary"] = node.outputs.detection.value
+                       && p.track_id == node.outputs.detection.value->track_id;
       r["keypoints"] = points(p.keypoints, w, h);
       if(world)
       {

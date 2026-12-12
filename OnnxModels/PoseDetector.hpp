@@ -143,6 +143,10 @@ enum class PoseRenderMode
   SkeletonOnly,    // Draw skeleton on black background
 };
 
+// The single-pose outlets can follow a subject without modifying association.
+enum class PrimarySelection { Confidence, Largest, Follow, TrackID };
+enum class CropOrientation { Auto, Detector, Inverted };
+
 // Keypoint data output format
 enum class KeypointOutputFormat
 {
@@ -193,6 +197,7 @@ enum class KeypointOutputFormat
   // faces index them in the Body Model file's order).
   MeshVertices,
   WorldXYZConfidence, // Fixed (metric x, y, z, confidence) for every world joint.
+  XYConfidence, // Fixed x,y,confidence for every joint, including weak ones.
   // No triangles + smooth normals format: score's mesh objects recompute
   // normals from the soup.
 };
@@ -235,6 +240,15 @@ struct PoseJob
 {
   ModelJob<const PoseModel> landmark, detector, reid;
   ModelJob<const Onnx::Mhr::Model> body;
+};
+
+// A short-lived, detector-anchored window. Never infer absolute scale from a
+// model which may simply regress the extent of the crop it was given.
+struct LandmarkWindow
+{
+  Onnx::ROI::Rect rect;
+  Onnx::Vec2 offset{};
+  float score{};
 };
 
 struct PoseDetector : OnnxObject
@@ -296,7 +310,8 @@ public:
       halp_meta(
           description,
           "Layout of the Geometry outlets, for GPU rendering: flat keypoint "
-          "arrays, bone lines, the detection bounding box (XYWH / X1Y1X2Y2, "
+          "arrays (XYConfidence retains every joint), bone lines, the detection "
+          "bounding box (XYWH / X1Y1X2Y2, "
           "normalized [0,1]), Flattened — the full per-instance record "
           "(ids + box + keypoints) — or, for 3D models, World XYZ (metres, "
           "hip-origin), World XYZ Confidence (one xyzw per joint; w is confidence, "
@@ -315,9 +330,8 @@ public:
     {
       halp_meta(
           description,
-          "Two-stage only: derive the ROI from the previous frame's landmarks "
-          "and skip the detector (faster + steadier, like MediaPipe). "
-          "Experimental — feedback can drift on some models; off by default.");
+          "Follow landmarks between detections for two-stage models and MoveNet. "
+          "Not applicable to end-to-end detectors (YOLO, RTMO).");
       bool value = false;
     } track_roi;
 
@@ -354,7 +368,8 @@ public:
       halp_meta(
           description,
           "Track ROI: re-run the detector every N frames; reuse per-track ROIs "
-          "in between (1 = detect every frame). Track IDs + Track ROI only.");
+          "in between (1 = detect every frame). Also applies to single top-down "
+          "models; MediaPipe single-subject models re-detect on loss.");
     } detector_cadence;
 
     ModelPort<"Re-ID Model"> reid_model;
@@ -595,6 +610,34 @@ public:
           "to inference.");
     } lookahead;
 
+    struct : halp::enum_t<PrimarySelection, "Primary Subject">
+    {
+      halp_meta(description, "Track IDs: select Detection and Geometry by confidence, "
+          "largest box, follow the largest with size hysteresis, or require a specific ID. "
+          "Poses always includes every subject.");
+    } primary_selection;
+    struct : halp::spinbox_i32<"Subject ID", halp::range{0, 1000000, 1}>
+    {
+      halp_meta(description, "TrackID mode only. No primary output when this ID is absent.");
+    } subject_id;
+    struct : halp::toggle<"Preview Primary Only">
+    {
+      halp_meta(description, "Draw only the selected subject, without hiding other tracks from the data outlets.");
+      bool value = false;
+    } preview_primary;
+    struct : halp::toggle<"SimCC Peak Scores">
+    {
+      halp_meta(description, "For SimCC models trained with raw target peaks, use the weaker "
+          "X/Y peak instead of sigmoid logits. Retune Min Confidence for this scale. "
+          "CIGPose already uses peaks.");
+      bool value = false;
+    } simcc_peaks;
+    struct : halp::enum_t<CropOrientation, "Crop Orientation">
+    {
+      halp_meta(description, "Track ROI on top-down landmarks: Auto follows COCO torso inversion; "
+          "Detector retains detector alignment; Inverted adds a half-turn. Does not rotate camera-conditioned 3D or MediaPipe crops.");
+    } crop_orientation;
+
   } inputs;
 
   struct
@@ -682,6 +725,11 @@ public:
         halp::item<&ins::min_confidence> min_confidence;
         halp::item<&ins::min_size> min_size;
         halp::item<&ins::track_ids> track_ids;
+        halp::item<&ins::primary_selection> primary_selection;
+        halp::item<&ins::subject_id> subject_id;
+        halp::item<&ins::preview_primary> preview_primary;
+        halp::item<&ins::simcc_peaks> simcc_peaks;
+        halp::item<&ins::crop_orientation> crop_orientation;
         halp::item<&ins::max_instances> max_instances;
         halp::item<&ins::track_memory> track_memory;
         halp::item<&ins::hold_frames> hold_frames;
@@ -889,7 +937,7 @@ private:
   void drawSkeleton(
       const DetectedPose& pose, PoseWorkflow workflow, int mesh_slot = -1);
   // Draw all of m_instances onto one output image (multi-instance path).
-  void drawAllSkeletons(PoseWorkflow workflow);
+  void drawAllSkeletons(PoseWorkflow workflow, int primary);
   // Draw one pose's connections + points into an open ctx overlay.
   void drawOnePose(
       Overlay& ov, const DetectedPose& pose, PoseWorkflow workflow, int w,
@@ -1080,6 +1128,12 @@ private:
   Onnx::Track::PoseTracker m_tracker;
 
   // Tracking-loop state (two-stage path)
+  std::array<LandmarkWindow, 16> m_windows{};
+  int m_window_count{};
+  int m_primary_id{-1};
+  int m_frame_w{}, m_frame_h{};
+  bool m_was_multi{}, m_was_roi{};
+  CropOrientation m_orientation{};
   bool m_tracking{false};               // valid ROI carried from prev frame?
   Onnx::RectSmoother m_roi_smoother;    // temporal ROI stabilization
   std::vector<PoseKeypoint> m_last_keypoints; // image-normalized, prev frame

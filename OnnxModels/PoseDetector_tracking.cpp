@@ -403,12 +403,11 @@ void PoseDetector::runMultiInstance(
   const int mh = role.input_h > 0 ? role.input_h : 256;
   const int max_inst = std::clamp(static_cast<int>(inputs.max_instances.value), 1, 16);
 
-  // Per-track ROI feedback (detector-skip) is only steady for the
-  // MediaPipe-rotated landmark kinds; top-down (SimCC/heatmap) re-detects.
   // A top-down hand model (RTMPose-hand) is steady on the box of its own
   // landmarks, the crop a hand detector gives it.
   const bool hands = role.domain == Onnx::ModelDomain::Hand;
   const bool hand_topdown = hands && role.kind != Onnx::ModelKind::HandLandmark;
+  const bool bounded = topDownFeedback(role) && !hands && inputs.track_roi.value;
   const bool roi_trackable
       = role.kind == Onnx::ModelKind::BlazePoseLandmark
         || role.kind == Onnx::ModelKind::HandLandmark
@@ -436,8 +435,22 @@ void PoseDetector::runMultiInstance(
   bool refine = false; // see refineHandRect
   const bool use_track_rois
       = inputs.track_roi.value && roi_trackable && !m_tracker.tracks().empty()
-        && (merge || m_frames_since_detect < detect_cadence);
-  if(use_track_rois)
+        && (merge || m_frames_since_detect + 1 < detect_cadence);
+  if(bounded && m_window_count > 0 && m_window_count <= max_inst
+     && m_frames_since_detect + 1 < detect_cadence)
+  {
+    ++m_frames_since_detect;
+    for(int i = 0; i < m_window_count; ++i)
+      if(!hasCropDetail(src, m_windows[i].rect))
+        m_window_count = 0;
+    for(int i = 0; i < m_window_count; ++i)
+    {
+      m_rois.push_back(m_windows[i].rect);
+      m_roi_scores.push_back(m_windows[i].score);
+      m_roi_refine.push_back(false);
+    }
+  }
+  else if(use_track_rois)
   {
     ++m_frames_since_detect;
     for(const auto& tk : m_tracker.tracks())
@@ -482,6 +495,7 @@ void PoseDetector::runMultiInstance(
         std::move(m_dets), 0.45f, role.domain == Onnx::ModelDomain::Body ? 0.f : 0.8f);
     if(m_dets.empty() && n_tracked == 0)
     {
+      m_window_count = 0;
       coastOrPassthrough(draw, src);
       return;
     }
@@ -496,9 +510,15 @@ void PoseDetector::runMultiInstance(
     {
       if(static_cast<int>(m_rois.size()) >= max_inst)
         break;
-      const Onnx::ROI::Rect r = detectionRect(role, d, W, H);
+      auto r = detectionRect(role, d, W, H);
       if(!rectValid(r, W, H, hands))
         continue;
+      if(bounded)
+      {
+        refreshOrientation(r, role, m_orientation, std::span(m_windows).first(m_window_count));
+        if(!hasCropDetail(src, r))
+          continue;
+      }
       // A hand already tracked: its landmark ROI is the better crop.
       const bool covered = std::any_of(
           m_rois.begin(), m_rois.begin() + n_tracked,
@@ -514,11 +534,32 @@ void PoseDetector::runMultiInstance(
 
   if(m_rois.empty())
   {
+    m_window_count = 0;
     coastOrPassthrough(draw, src);
     return;
   }
 
   runLandmarkBatch(role, draw, src, m_rois); // batched if the model allows
+
+  // m_instance_roi still addresses this batch here, before filtering,
+  // association, remapping and rendering. Never feed a held pose back in.
+  m_window_count = 0;
+  if(bounded && m_instances.size() == m_rois.size())
+  {
+    m_window_count = int(m_rois.size());
+    for(size_t i = 0; i < m_instances.size(); ++i)
+    {
+      const int j = m_instance_roi[i];
+      if(detect)
+        m_windows[j] = {m_rois[j], {}, m_roi_scores[j]};
+      if(!followLandmarks(m_windows[j], role, m_instances[i].keypoints, W, H, detect, m_orientation))
+      {
+        // Do not extrapolate weak joints. Refresh immediately but retain the
+        // last orientation for matching detections across this one frame.
+        m_frames_since_detect = detect_cadence;
+      }
+    }
+  }
 
   // Whole-hand boxes: a second batch on the rects the first pass's landmarks
   // give (see refineHandRect), for the hands detected from such a box. Each
@@ -850,17 +891,10 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     for(auto& pose : m_instances)
       remapPose(pose);
 
-  // primary = highest-confidence instance (back-compat single-pose ports)
-  int primary = -1;
-  float best = -1.f;
-  for(size_t i = 0; i < m_instances.size(); ++i)
-    if(m_instances[i].mean_confidence > best)
-    {
-      best = m_instances[i].mean_confidence;
-      primary = static_cast<int>(i);
-    }
-
-  drawAllSkeletons(draw);
+  const int primary = selectPrimary(
+      m_instances, inputs.primary_selection.value, inputs.subject_id.value, m_primary_id);
+  m_primary_id = primary < 0 ? -1 : m_instances[primary].track_id;
+  drawAllSkeletons(draw, primary);
 
   outputs.poses.value = m_instances;
   if(primary >= 0)

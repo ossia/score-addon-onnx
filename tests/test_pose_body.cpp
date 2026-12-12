@@ -606,4 +606,93 @@ TEST_CASE("Multi-face FaceMesh finds every face", "[onnx][pose][model]")
   std::sort(xs.begin(), xs.end());
   for(size_t i = 1; i < xs.size(); i++)
     CHECK(xs[i] - xs[i - 1] > 0.2);
+
+  REQUIRE(poses.size() == 3);
+  auto& in = h.node.inputs;
+  auto& out = h.node.outputs;
+  in.primary_selection.value = OnnxModels::PrimarySelection::TrackID;
+  in.preview_primary.value = true;
+  in.data_format.value = OnnxModels::KeypointOutputFormat::XYConfidence;
+  in.subject_id.value = poses[1].track_id;
+  h.run(frame);
+  REQUIRE(out.detection.value);
+  CHECK(out.detection.value->track_id == poses[1].track_id);
+  REQUIRE(out.geometry.value.size() == 478 * 3);
+  CHECK(out.geometry.value[3 * 200] == out.detection.value->keypoints[200].x);
+  CHECK(out.geometry.value[3 * 200 + 2] == out.detection.value->keypoints[200].confidence);
+  in.subject_id.value = 99999;
+  h.run(frame);
+  CHECK_FALSE(out.detection.value);
+  CHECK(out.geometry.value.empty());
+  CHECK(out.poses.value.size() == 3);
+  CHECK(out.poses_geometry.value.size() == 6 * 478 * 3);
+}
+
+TEST_CASE("Primary selection separates association from presentation", "[pose]")
+{
+  using namespace OnnxModels;
+  std::array<DetectedPose, 2> poses{};
+  poses[0].track_id = 17;
+  poses[0].mean_confidence = .9f;
+  poses[0].box = {0.f, 0.f, .3f, .4f};
+  poses[1].track_id = 4;
+  poses[1].mean_confidence = .7f;
+  poses[1].box = {0.f, 0.f, .4f, .4f};
+  using S = PrimarySelection;
+  CHECK(selectPrimary(poses, S::Confidence, 0, 4) == 0);
+  CHECK(selectPrimary(poses, S::Largest, 0, 17) == 1);
+  CHECK(selectPrimary(poses, S::Follow, 0, 17) == 0);
+  CHECK(selectPrimary(poses, S::Follow, 0, -1) == 1);
+  poses[1].box.w = .8f;
+  CHECK(selectPrimary(poses, S::Follow, 0, 17) == 1);
+  std::swap(poses[0], poses[1]);
+  CHECK(selectPrimary(poses, S::TrackID, 17, 4) == 1);
+  CHECK(selectPrimary(poses, S::TrackID, 2, 4) == -1);
+  CHECK(selectPrimary({}, S::Follow, 0, 17) == -1);
+}
+
+TEST_CASE("Landmark feedback retains detector scale, offset and orientation", "[pose]")
+{
+  using namespace OnnxModels;
+  using D = Onnx::ModelDomain;
+  using C = CropOrientation;
+  Onnx::ModelRole role{};
+  role.kind = Onnx::ModelKind::HeatmapPose;
+  CHECK(topDownFeedback(role));
+  for(auto domain : {D::Face, D::Hand, D::Animal})
+  {
+    role.domain = domain;
+    LandmarkWindow win{{240, 120, 160, 160, .2f}};
+    std::vector<PoseKeypoint> k(domain == D::Hand ? 21 : 68, {.4f, .3f, 0.f, .9f});
+    REQUIRE(followLandmarks(win, role, k, 640, 480, true, C::Auto));
+    for(auto& p : k)
+      p.x += .025f;
+    for(int i = 0; i < 10; ++i)
+      CHECK(followLandmarks(win, role, k, 640, 480, false, C::Auto));
+    CHECK(win.rect.cx == Catch::Approx(256.f));
+    CHECK(win.rect.cy == Catch::Approx(120.f));
+    CHECK(win.rect.w == 160.f);
+    CHECK(win.rect.angle == .2f);
+    for(auto& p : k)
+      p.x += .4f;
+    CHECK_FALSE(followLandmarks(win, role, k, 640, 480, false, C::Auto));
+  }
+  role.domain = D::Body;
+  LandmarkWindow win{{320, 240, 300, 400, 0}};
+  std::vector<PoseKeypoint> k(133, {.9f, .1f, 0.f, 1.f});
+  for(int j : {5, 6, 11, 12})
+    k[j] = {.5f, j < 11 ? .65f : .35f, 0.f, .8f};
+  CHECK(followLandmarks(win, role, k, 640, 480, true, C::Auto));
+  CHECK(win.rect.angle == Catch::Approx(M_PI));
+  Onnx::ROI::Rect r{320, 240, 300, 400, 0};
+  refreshOrientation(r, role, C::Auto, std::span(&win, 1));
+  CHECK(r.angle == win.rect.angle);
+  k[6].confidence = 0.f;
+  CHECK_FALSE(followLandmarks(win, role, k, 640, 480, false, C::Auto));
+  std::array<uint8_t, 32 * 36 * 4> data{};
+  const Onnx::ImageView src{data.data(), 32, 32, 4, 36 * 4};
+  r = {16, 16, 24, 24, 0};
+  CHECK_FALSE(hasCropDetail(src, r));
+  data[4 * (16 * 36 + 16) + 1] = 20;
+  CHECK(hasCropDetail(src, r));
 }

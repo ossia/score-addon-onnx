@@ -252,3 +252,5 @@ python tests/pose-motion/compare_blaze.py --raw baseline-raw.json candidate-raw.
 Face and hand validation, including low-resolution webcam inputs, the historical accuracy/identity gates, and runnable scorers: [FACE_HAND.md](FACE_HAND.md).
 
 See [timestamped lookahead](TEMPORAL.md) for the optional native temporal outlet, accuracy/latency comparisons and reproduction steps.
+
+See also [detector-anchored ROI, subject selection and follow preset comparisons](FOLLOW.md).

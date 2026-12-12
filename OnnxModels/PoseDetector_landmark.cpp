@@ -136,7 +136,8 @@ void decodeLandmark(
     const Onnx::ModelRole& role, const Onnx::ModelSpec& spec,
     std::span<Ort::Value> outspan, int mw, int mh, float min_conf,
     std::vector<LandmarkKp>& kps, std::vector<LandmarkKp>* world = nullptr,
-    bool crop_padded = false, const HmrSink& hmr = {}, float* instance_score = nullptr)
+    bool crop_padded = false, const HmrSink& hmr = {}, float* instance_score = nullptr,
+    bool peak_scores = false)
 {
   kps.clear();
   if(instance_score)
@@ -286,7 +287,7 @@ void decodeLandmark(
     {
       Onnx::RTMPose::OutputFormat fmt;
       auto config = Onnx::RTMPose::detectConfig(outspan, &fmt);
-      config.peak_score = role.cigpose;
+      config.peak_score = role.cigpose || peak_scores;
       config.input_width = mw;
       config.input_height = mh;
       std::optional<Onnx::RTMPose::PoseResult> r;
@@ -671,7 +672,7 @@ float PoseDetector::landmarkKeypoints(
       role, spec, outspan, mw, mh, static_cast<float>(inputs.min_confidence),
       kps, out_world ? &wkps : nullptr, crop_padded,
       HmrSink{&m_hmr_out, &m_trans_scratch, &m_params_scratch, &m_offset_scratch},
-      &instance_score);
+      &instance_score, inputs.simcc_peaks.value);
 
   std::swap(storage, t.storage);
 
@@ -1038,7 +1039,7 @@ void PoseDetector::runLandmarkBatch(
         static_cast<float>(inputs.min_confidence), kps, &wkps,
         /*crop_padded=*/true,
         HmrSink{&m_hmr_out, &m_trans_scratch, &m_params_scratch, &m_offset_scratch},
-        &instance_score);
+        &instance_score, inputs.simcc_peaks.value);
     pushFromKps(
         kps, wkps, Onnx::ROI::rectToAffine(rois[b], mw, mh), roiScore(b),
         instance_score, static_cast<int>(b));
