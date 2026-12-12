@@ -1,5 +1,6 @@
 #pragma once
 #include <Onnx/helpers/OneEuro.hpp>
+#include <Onnx/helpers/JointGate.hpp>
 
 #include <Eigen/Dense>
 
@@ -77,7 +78,7 @@ struct Detection
 enum class MotionGate : std::uint8_t
 {
   None,        // no motion gate (baseline; IoU/OKS/ReID gating only)
-  MaxSpeed,    // analytic: center move <= max_speed * box_size * (1 + frames_lost)
+  MaxSpeed,    // analytic: center move <= max_speed * box_size * elapsed nominal steps
   Mahalanobis, // Kalman gating distance vs chi-square threshold (DeepSORT)
 };
 
@@ -156,7 +157,7 @@ struct Config
   // track's predicted state.
   MotionGate motion_gate = MotionGate::None;
   float max_speed = 2.0f;        // MaxSpeed budget, in units of max(box_w,box_h)
-                                 // per frame, scaled by (1 + frames_lost).
+                                 // per 1/30 s since the last observation.
   float maha_thresh = 9.4877f;   // Mahalanobis chi-square 0.95 gate, 4 DOF (xyah).
   bool gate_relax_on_reid = true;// let an appearance match bypass the motion/size
                                  // gate (deliberate re-acquire after occlusion).
@@ -207,6 +208,9 @@ struct Config
   float stitch_grow = 0.25f;
   float display_amount{}; // >1: extra smoothing for publication only
   double arrival_seconds{};
+  float joint_speed{}; // 0 disables the independent landmark gate
+  float aspect{1.f};
+  std::span<const Skel::Bone> edges{};
 };
 
 // ByteTrack 8-dim Kalman filter (state [x,y,a,h, vx,vy,va,vh], a = w/h).
@@ -389,6 +393,9 @@ struct Tracklet
   int hits = 0;
   int age = 0;
   int time_since_update = 0;
+  double observed_at{};
+  JointGate joint_gate;
+  std::vector<Keypoint> gated_world;
   bool confirmed = false;
   // True while this track holds a FRESHLY-MINTED id (the birth-time gallery
   // re-acquire failed or didn't run). Such a track keeps re-checking the gallery
@@ -504,7 +511,7 @@ public:
           continue;
         for(int di : high)
         {
-          if(d_used[di])
+          if(d_used[di] || !plausible(t, dets[di]))
             continue;
           // A subject's size changes little over a few frames.
           const Box& db = dets[di].box;
@@ -662,10 +669,42 @@ private:
            + _cfg.biou_grow * float(std::max(0, t.time_since_update - 1));
   }
 
+  // One invariant across primary association, ByteTrack recovery, OCR and
+  // stitching. OCR changes the overlap reference, never the motion budget.
+  bool plausible(const Tracklet& t, const Detection& d) const
+  {
+    if(_cfg.motion_gate == MotionGate::None && !_cfg.gate_size) return true;
+    if(_cfg.gate_relax_on_reid && _cfg.use_reid && !t.embedding.empty()
+       && t.embedding.size() == d.embedding.size()
+       && cosine(t.embedding, d.embedding) >= _cfg.emb_gate)
+      return true;
+    const Box& last = t.last_obs;
+    if(_cfg.motion_gate == MotionGate::MaxSpeed)
+    {
+      // predict() already counted this frame. Untimed library users keep a
+      // nominal step per update. Measure displacement, not prediction error.
+      const double elapsed = _cfg.arrival_seconds - t.observed_at;
+      const float steps = elapsed > 0. ? float(30. * elapsed) : float(t.time_since_update);
+      const float budget = _cfg.max_speed * std::max(last.w, last.h) * steps;
+      if(std::hypot(d.box.cx - last.cx, d.box.cy - last.cy) > budget) return false;
+    }
+    else if(_cfg.motion_gate == MotionGate::Mahalanobis
+            && _kf.gatingDistance(t.mean, t.cov, boxToXyah(d.box)) > _cfg.maha_thresh)
+      return false;
+    if(_cfg.gate_size)
+    {
+      const float at = last.w * last.h, ad = d.box.w * d.box.h;
+      if(at > 0.f && ad > 0.f && std::max(ad / at, at / ad) > _cfg.max_size_ratio)
+        return false;
+    }
+    return true;
+  }
+
   // full: stage 1 (IoU + OKS + appearance + direction); else IoU only, against
   // the track's prediction, or its last observation (last_obs: OCR stage).
   float cost(const Tracklet& t, const Detection& d, bool full, bool last_obs = false) const
   {
+    if(!plausible(t, d)) return kReject;
     const Box tb = last_obs ? t.last_obs : t.box();
     const float i = bufferedIou(tb, trackBuffer(t), d.box, _cfg.biou_buffer);
     if(!full)
@@ -688,34 +727,6 @@ private:
     const bool emb_ok = have_emb && emb_cos >= _cfg.emb_gate;
     if(!box_ok && !pose_ok && !emb_ok)
       return kReject;
-
-    // Plausibility gates. An appearance match can deliberately bypass them
-    // (re-acquire after occlusion) when gate_relax_on_reid is set.
-    const bool reid_relax = _cfg.gate_relax_on_reid && emb_ok;
-    if(!reid_relax)
-    {
-      if(_cfg.motion_gate == MotionGate::MaxSpeed)
-      {
-        const float ddx = d.box.cx - tb.cx, ddy = d.box.cy - tb.cy;
-        const float disp = std::sqrt(ddx * ddx + ddy * ddy);
-        const float budget = _cfg.max_speed * std::max(tb.w, tb.h)
-                             * float(1 + t.time_since_update);
-        if(disp > budget)
-          return kReject;
-      }
-      else if(_cfg.motion_gate == MotionGate::Mahalanobis)
-      {
-        if(_kf.gatingDistance(t.mean, t.cov, boxToXyah(d.box)) > _cfg.maha_thresh)
-          return kReject;
-      }
-      if(_cfg.gate_size)
-      {
-        const float at = tb.w * tb.h, ad = d.box.w * d.box.h;
-        if(at > 0.f && ad > 0.f
-           && (ad > at ? ad / at : at / ad) > _cfg.max_size_ratio)
-          return kReject;
-      }
-    }
 
     float c = _cfg.w_iou * (1.f - i);
     if(have_oks)
@@ -754,7 +765,7 @@ private:
     const float dt = _cfg.smooth_dt > 0.f ? _cfg.smooth_dt : kNominalFrameDt;
     if(!d.world.empty())
     {
-      t.world_smooth = d.world;
+      t.world_smooth = _cfg.joint_speed > 0.f ? t.gated_world : d.world;
       if(_cfg.smooth)
       {
         t.world_smoother.configure(_cfg.world_min_cutoff, _cfg.world_beta);
@@ -847,27 +858,41 @@ private:
     }
   }
 
-  void updateLandmarks(Tracklet& t, const Detection& d)
+  void observe(Tracklet& t, const Detection& d)
+  {
+    t.observed_at = _cfg.arrival_seconds;
+    t.kpts = d.keypoints;
+    if(_cfg.joint_speed > 0.f)
+    {
+      t.gated_world = d.world;
+      t.joint_gate.apply(t.kpts, t.gated_world, t.observed_at, _cfg.aspect,
+                         _cfg.joint_speed, _cfg.edges);
+    }
+    else
+      t.joint_gate.reset();
+  }
+
+  void updateLandmarks(Tracklet& t)
   {
     // per-track One-Euro on the observed keypoints
-    if(_cfg.smooth && !d.keypoints.empty())
+    if(_cfg.smooth && !t.kpts.empty())
     {
       t.smoother.configure(_cfg.smooth_min_cutoff, _cfg.smooth_beta);
-      t.smoother.ensure(d.keypoints.size() * 2);
-      t.kpts_smooth.resize(d.keypoints.size());
-      for(size_t i = 0; i < d.keypoints.size(); ++i)
+      t.smoother.ensure(t.kpts.size() * 2);
+      t.kpts_smooth.resize(t.kpts.size());
+      for(size_t i = 0; i < t.kpts.size(); ++i)
       {
-        const float trust = _cfg.weight_joint_scores ? landmarkTrust(d.keypoints[i].score) : 1.f;
-        t.kpts_smooth[i].x = filterLandmark(t.smoother.f[2 * i], d.keypoints[i].x, trust);
-        t.kpts_smooth[i].y = filterLandmark(t.smoother.f[2 * i + 1], d.keypoints[i].y, trust);
-        t.kpts_smooth[i].z = d.keypoints[i].z;
-        t.kpts_smooth[i].score = d.keypoints[i].score;
+        const float trust = _cfg.weight_joint_scores ? landmarkTrust(t.kpts[i].score) : 1.f;
+        t.kpts_smooth[i].x = filterLandmark(t.smoother.f[2 * i], t.kpts[i].x, trust);
+        t.kpts_smooth[i].y = filterLandmark(t.smoother.f[2 * i + 1], t.kpts[i].y, trust);
+        t.kpts_smooth[i].z = t.kpts[i].z;
+        t.kpts_smooth[i].score = t.kpts[i].score;
       }
     }
     else
     {
       t.smoother.reset();
-      t.kpts_smooth = d.keypoints;
+      t.kpts_smooth = t.kpts;
     }
   }
 
@@ -894,9 +919,9 @@ private:
     t.have_dir = true;
 
     t.score = d.score;
-    t.kpts = d.keypoints;
+    observe(t, d);
 
-    updateLandmarks(t, d);
+    updateLandmarks(t);
     t.display.update(t.kpts_smooth, _cfg.arrival_seconds, _cfg.smooth ? _cfg.display_amount : 0.f);
     updatePayload(t, d);
 
@@ -998,11 +1023,11 @@ private:
           d.embedding.empty() ? "no" : "yes");
     _kf.initiate(boxToXyah(d.box), t.mean, t.cov);
     t.last_obs = d.box;
-    t.kpts = d.keypoints;
+    observe(t, d);
     if(_cfg.weight_joint_scores)
-      updateLandmarks(t, d);
+      updateLandmarks(t);
     else
-      t.kpts_smooth = d.keypoints; // start the filter on the first matched update
+      t.kpts_smooth = t.kpts; // start the filter on the first matched update
     t.display.update(t.kpts_smooth, _cfg.arrival_seconds, _cfg.smooth ? _cfg.display_amount : 0.f);
     updatePayload(t, d); // fresh filters: the first sample passes through
     t.embedding = d.embedding;

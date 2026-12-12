@@ -41,6 +41,12 @@ namespace OnnxModels
 {
 struct PoseDetectorReplay
 {
+  static void publish(PoseDetector& node, double time, std::vector<DetectedPose> poses)
+  {
+    node.m_arrival_seconds = time;
+    node.m_instances = std::move(poses);
+    node.emitInstances(PoseWorkflow::YOLOPose, true);
+  }
   static void arrive(PoseDetector& node, double time) { node.onFreshFrame(time); }
 };
 }
@@ -179,6 +185,13 @@ void applyPreset(
       case 44:
         readEnum(in.crop_orientation);
         break;
+      case 45: in.joint_gate.value = b; break;
+      case 46: in.joint_speed.value = f; break;
+      case 47: in.reid_override.value = b; break;
+      case 48: readEnum(in.target_loss); break;
+      case 49: in.follow_grace.value = i; break;
+      case 50: in.validate_simcc.value = b; break;
+      case 51: in.peak_scale.value = f; break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })
@@ -300,10 +313,14 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
       for(int k = 0; k < 2; k++)
         feed(node, blank);
     std::optional<double> arrival;
-    if (!pts_file.empty())
+    if(!pts_file.empty())
     {
+      std::string stamp;
+      REQUIRE(bool(std::getline(pts, stamp)));
+      std::istringstream time{stamp};
       double seconds{};
-      REQUIRE(bool(pts >> seconds));
+      REQUIRE(bool(time >> seconds));
+      REQUIRE((time >> std::ws).eof()); // one timestamp, not a frame-index/time pair
       arrival = seconds;
     }
     for(int k = 0; k < repeat; k++)
@@ -334,6 +351,10 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
 
     std::vector<OnnxModels::DetectedPose> poses = node.outputs.poses.value;
     // Single-instance workflows only fill the detection outlet.
+    const auto published = poses.size();
+    if(node.inputs.track_ids.value && node.inputs.follow_grace.value > 0 && node.outputs.detection.value
+       && node.outputs.detection.value->mean_confidence == 0.f)
+      poses.push_back(*node.outputs.detection.value); // synthetic primary, not in Poses
     if(!node.inputs.track_ids.value || poses.empty())
     {
       poses.clear();
@@ -349,7 +370,8 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
       r["image_id"] = id;
       if(node.inputs.primary_selection.value != OnnxModels::PrimarySelection::Confidence)
         r["primary"] = node.outputs.detection.value
-                       && p.track_id == node.outputs.detection.value->track_id;
+                       && p.track_id == node.outputs.detection.value->track_id
+                       && (poses.size() <= published || &p == &poses.back());
       r["keypoints"] = points(p.keypoints, w, h);
       if(world)
       {
@@ -382,4 +404,69 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   REQUIRE(out.open(QIODevice::WriteOnly));
   out.write(QJsonDocument(doc).toJson(QJsonDocument::Compact));
   std::printf("%d frames, %.1f ms/frame\n", frames, frames ? ms / frames : 0.);
+}
+
+TEST_CASE("Follow grace does not lend the primary ports to a spectator", "[pose][gate]")
+{
+  using namespace OnnxModels;
+  for(auto policy : {TargetLoss::Blank, TargetLoss::Hold, TargetLoss::Predict})
+  {
+    PoseDetector node;
+    QImage image(96, 64, QImage::Format_RGBA8888);
+    image.fill(Qt::black);
+    auto& in = node.inputs;
+    in.image.texture.bytes = image.bits();
+    in.image.texture.width = image.width();
+    in.image.texture.height = image.height();
+    in.track_ids.value = true;
+    in.primary_selection.value = PrimarySelection::Follow;
+    in.follow_grace.value = 125;
+    in.target_loss.value = policy;
+    in.smoothing.value = false;
+    in.data_format.value = KeypointOutputFormat::XYZConfidence;
+    DetectedPose a{}, b{};
+    a.keypoints = {{.55f, .4f, -.25f, .9f}};
+    b.keypoints = {{.1f, .4f, .1f, .9f}};
+    a.box = {.4f, .2f, .3f, .5f};
+    b.box = {0.f, .3f, .2f, .2f};
+    a.mean_confidence = b.mean_confidence = .9f;
+    auto& out = node.outputs;
+    for(int i = 0; i < 6; ++i)
+    {
+      a.box.x += .01f;
+      a.keypoints[0].x += .01f;
+      PoseDetectorReplay::publish(node, i * .033, {a, b});
+    }
+    REQUIRE(out.detection.value);
+    const auto subject = *out.detection.value;
+    REQUIRE(out.geometry.value.size() == 4);
+    CHECK(out.geometry.value[2] == -.25f);
+    PoseDetectorReplay::publish(node, .2, {b});
+    REQUIRE(out.poses.value.size() == 1);
+    CHECK(out.poses.value.front().track_id != subject.track_id);
+    if(policy == TargetLoss::Blank)
+    {
+      CHECK_FALSE(out.detection.value);
+      CHECK(out.geometry.value.empty());
+    }
+    else
+    {
+      REQUIRE(out.detection.value);
+      CHECK(out.detection.value->track_id == subject.track_id);
+      CHECK(out.detection.value->mean_confidence == 0.f);
+      REQUIRE(out.geometry.value.size() == 4);
+      CHECK(out.geometry.value[3] == 0.f);
+      if(policy == TargetLoss::Hold)
+        CHECK(out.geometry.value[0] == subject.keypoints[0].x);
+      else
+        CHECK(out.geometry.value[0] > subject.keypoints[0].x);
+    }
+    PoseDetectorReplay::publish(node, .23, {a,b});
+    REQUIRE(out.detection.value);
+    CHECK(out.detection.value->track_id == subject.track_id);
+    CHECK(out.detection.value->mean_confidence > 0.f);
+    PoseDetectorReplay::publish(node, .37, {b});
+    REQUIRE(out.detection.value);
+    CHECK(out.detection.value->track_id != subject.track_id);
+  }
 }

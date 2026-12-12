@@ -104,3 +104,123 @@ disabled, none of the six bounded variants output a pose during the 14-frame
 blackout. Tracking trades some localization precision for reduced detector
 work: for example, RTMPose Palm's p95 deviation after undoing translation
 increased from 4.58 to 5.26 pixels. Use cadence 1 to refresh every frame.
+
+## Motion gates and live preset validation
+
+Open Pose Detector → Tracking, turn on Track IDs, and choose Primary Subject →
+Follow. This selects the primary Detection and Geometry, not the order of Poses.
+Preview Primary Only affects the drawing. Follow may still prefer a subject
+more than twice as large while both are present. TrackID pins an ID instead.
+
+* Follow Grace (ms) > 0 reserves a missing ID before another may replace it.
+  Target Loss selects Blank, Hold or Predict. Prediction translates the last
+  screen pose by its box-center velocity, capped at 100 ms and 15% per axis.
+  It does not extrapolate depth or drive inference, association, preview or
+  the temporal estimator. Synthetic primary samples have zero confidence;
+  use fixed XYConfidence or XYZConfidence, not confidence-compacted arrays.
+  XYZConfidence is normalized screen x/y, model z (root-relative metres for
+  RTMW3D), confidence. It is not calibrated camera XYZ. With the joint gate,
+  legacy Detection Hold also marks retained coordinates as zero confidence.
+* Motion Gate governs **association**, including low-score recovery, OCR and
+  stitching. Max Speed is displacement from last observed center in normalized
+  box sizes per 1/30 s, scaled by measured elapsed time, not predicted error.
+  Mahalanobis uses the track's predicted covariance. Re-ID Overrides Gate
+  permits an explicit appearance exception to live association; gallery lookup
+  for already retired IDs is separate. Existing presets with a motion gate
+  enabled now enforce it on recovery; the default remains None.
+* Joint Gate is independent of Track IDs and smoothing. It estimates screen
+  motion with component medians, uses previous subject scale, bounded joint
+  velocity and available native bone neighbours, then rejects unsupported
+  innovations before live and temporal smoothing. For 133 landmarks the first
+  17 define the body. Joint Speed is in approximate subject sizes/second.
+  It is not a hard cap on coherent motion. Rejection holds depth and paired
+  world values and zeros confidence; it cannot validate a depth-only error.
+  A sustained displacement may reacquire after 120 ms. Gaps over 250 ms reset
+  history. Per-track vectors reuse capacity; the warm 478-point gate test
+  counts allocations independently of model inference.
+* SimCC Peak Scores uses the weaker horizontal/vertical maximum, divided by
+  SimCC Peak Scale **before** clipping. Validate SimCC also penalizes separated
+  competing modes, zeroes endpoint/padded image observations, and separates
+  detector-crop evidence from joint scores. Detection scores can be carried
+  by a tracked crop between detector passes; they are not per-joint certainty.
+  These are heuristics, not probabilities. The seven new inlets occupy 45–51,
+  with Joint Gate and Validate SimCC off, grace zero and scale 1 by default.
+
+To stage the 10 additional `live-*.scp` variants, repaired BlazePose Good,
+and the 3 close-up-only whole-frame labels (no weights are copied):
+
+```sh
+P="$HOME/Documents/ossia/score/packages/pose-detector/presets/PoseDetector"
+python tests/pose-motion/live_presets.py "$P" /tmp/pose-live
+```
+
+Back up the four existing names before copying the staged files. Body Follow
+uses MaxSpeed, a joint budget of 9, Predict for 200 ms of grace and zero
+Detection Hold. Hand and face use Blank, 120 ms, and a joint budget of 6.
+The standalone BlazePose Good uses its original landmark model, a 224 detector,
+tracked crops and the single-person joint gate. These are alternatives, not
+silent rewrites of saved scores.
+
+### Results on the two performances
+
+Same source lists and arrival traces as above (one timestamp in seconds per
+line, **no index**). Use `follow_score.py aerial --threshold 0.25 trace.json`
+with the preset's actual Min Confidence; `stage` scores ankles. `matches`
+counts coordinates including holds/predictions; `scored_matches` also requires
+positive instance and joint scores and the joint cutoff. Prior builds did not
+zero confidence during coast. Sparse marks are matched within 60 px without
+requiring anatomical left/right. Half-frame steps exceed 960 px horizontally
+or 540 px vertically between adjacent primary outputs, summed over 12 limb
+joints, including low-confidence coordinates. Blank pairs are not counted.
+The rows compare entire configurations, not an isolated effect of the gate.
+
+Aerial, 2,074 frames. Baselines are whole-frame for the first two rows,
+stock multi-person for the next three and the original Good for the last.
+
+| model | half steps before → after | primary frames after (positive score) | wrists /65 before → after | above cutoff before → after | primary ID changes before → after |
+|---|---:|---:|---:|---:|---:|
+| RTMW3D | 367 → 5 | 2013 (1755) | 9 → 50 | 9 → 41 | single → 29 |
+| RTMPose WholeBody | 581 → 7 | 2007 (1712) | 3 → 27 | 3 → 16 | single → 35 |
+| CIGPose-X | 457 → 12 | 1981 (1743) | 38 → 49 | 36 → 36 | 153 → 27 |
+| RTMW-X | 308 → 1 | 1988 (1777) | 51 → 55 | 51 → 45 | 167 → 24 |
+| ViTPose | 324 → 12 | 1999 (1757) | 42 → 46 | 39 → 39 | 158 → 35 |
+| BlazePose Good | 1 → 0 | 1939 (1764) | 5 → 50 | 5 → 46 | single |
+
+Compared with the stronger stock **YOLOX** RTMW3D baseline (144 extreme steps,
+45 matches, 43 above threshold), the new variant loses two thresholded matches.
+Stock multi-person RTMPose had 22 above threshold. CIGPose-X within-ID extreme
+steps went from 2 to 7 even while the total fell. The same performer is not
+necessarily retained after a timeout. Do not infer IDF1 or 3D accuracy from these
+counts. Timing is excluded because inference runs shared the GPU.
+
+Stage, 846 frames. Same baselines. RTMPose remains poor on inverted bodies.
+
+| model | >100 px joint steps before → after | ankles /26 before → after | above cutoff after |
+|---|---:|---:|---:|
+| RTMW3D | 727 → 163 | 12 → 23 | 19 |
+| RTMPose WholeBody | 556 → 35 | 0 → 1 | 1 |
+| CIGPose-X | 626 → 411 | 7 → 14 | 14 |
+| RTMW-X | 341 → 77 | 23 → 25 | 22 |
+| ViTPose | 627 → 259 | 9 → 25 | 21 |
+| BlazePose Good | 70 → 84 | 0 → 11 | 11 |
+
+On the translated face and hand fixtures, Peppa-Pig and RTMPose Palm Follow
+both emitted 104/106 nonblank frames and 0/14 black frames. Their translation-
+corrected p95 deviations were 5.61 and 7.38 px. The 321-frame webcam yielded
+256 and 242 primary frames. CIGPose-L/M and ViTPose WholeBody variants were
+smoke-tested on 60 frames each, not scored over the entire clips.
+
+### Export scale probe
+
+`python tests/pose-motion/simcc_probe.py PACKAGE/landmarks CROPS` uses Python
+ONNX Runtime CPU, NumPy and OpenCV. Supply `body/`, `hand/`, `animal/` under
+CROPS. On 15 centered aerial crops (400×534), 4 gesture images and one
+[dog image](https://raw.githubusercontent.com/pytorch/hub/master/images/dog.jpg),
+median weaker X/Y peaks on real versus black crops were RTMPose WholeBody
+0.296/0.113, RTMW3D 0.559/0.254, RTMW-X 3.248/0.622, CIGPose L 0.560/0.195,
+M 0.485/0.150, X 0.626/0.202, RTMPose hand 0.707/0.068 and animal 0.981/0.162.
+All legacy sigmoid medians on black were >0.5. The hand postprocessed export
+has no raw peaks. Only RTMW-X gets scale 3.25 in the generated set; in the
+unscaled Follow trial it had 5 extreme aerial steps and 47 scored wrist
+matches. This is an empirical operating point for these weights, not a
+universal conversion or a reason to change existing face/hand calibration.

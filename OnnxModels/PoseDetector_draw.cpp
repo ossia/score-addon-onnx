@@ -1101,6 +1101,13 @@ void PoseDetector::appendGeometry(
       }
       break;
     }
+    case KeypointOutputFormat::XYZConfidence:
+    {
+      out.reserve(out.size() + kps.size() * 4);
+      for(const auto& k : kps)
+        out.insert(out.end(), {k.x, k.y, k.z, k.confidence});
+      break;
+    }
     case KeypointOutputFormat::XYZArray:
     {
       out.reserve(kps.size() * 3);

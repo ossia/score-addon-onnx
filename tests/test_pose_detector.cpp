@@ -2374,3 +2374,136 @@ TEST_CASE("Heavy presentation smoothing is time-based and leaves feedback alone"
     }
   }
 }
+
+TEST_CASE("Motion rejection survives every association pass", "[pose][gate]")
+{
+  using namespace Onnx::Track;
+  Config cfg;
+  cfg.min_hits = 1;
+  cfg.motion_gate = MotionGate::MaxSpeed;
+  cfg.max_speed = .25f;
+  auto matches = [&](float distance, float score, double interval, int gap = 0) {
+    PoseTracker tracker;
+    cfg.arrival_seconds = 0.;
+    tracker.configure(cfg);
+    Detection d{};
+    d.score = .95f;
+    d.box = {.3f, .5f, .3f, .3f};
+    d.embedding = {1.f, 0.f};
+    tracker.update({d});
+    const int id = tracker.tracks().at(0).id;
+    for(int i = 0; i < gap; ++i) tracker.update({});
+    cfg.arrival_seconds = interval;
+    tracker.configure(cfg);
+    d.box.cx += distance;
+    d.score = score;
+    return tracker.update({d}).at(0) == id;
+  };
+  for(bool recovery : {false, true})
+    for(float radius : {0.f, .75f})
+    {
+      cfg.recover_lost = recovery;
+      cfg.stitch_radius = radius;
+      for(float score : {.35f, .95f})
+      {
+        CHECK_FALSE(matches(.10f, score, 0.)); // previously granted two steps
+        CHECK(matches(.10f, score, 0., 1));
+        CHECK_FALSE(matches(.04f, score, 1. / 120.));
+        CHECK(matches(.04f, score, 1. / 30.));
+        CHECK(matches(.10f, score, 1. / 15.));
+      }
+    }
+  cfg.use_reid = true;
+  CHECK(matches(.18f, .95f, 1. / 30.));
+  cfg.gate_relax_on_reid = false;
+  CHECK_FALSE(matches(.18f, .95f, 1. / 30.));
+  cfg.motion_gate = MotionGate::Mahalanobis;
+  cfg.maha_thresh = .01f;
+  CHECK_FALSE(matches(.10f, .95f, 1. / 30.));
+  CHECK_FALSE(matches(.10f, .35f, 1. / 30.));
+}
+
+TEST_CASE("Joint rejection precedes filtering and survives rigid motion", "[pose][gate]")
+{
+  using namespace Onnx::Track;
+  for(bool smooth : {false, true})
+  {
+    Config cfg;
+    cfg.min_hits = 1;
+    cfg.joint_speed = 6.f;
+    cfg.smooth = smooth;
+    cfg.edges = Onnx::Skel::hand21_bones;
+    PoseTracker tracker;
+    Detection d{};
+    d.box = {.5f, .5f, .35f, .4f};
+    d.score = .95f;
+    d.keypoints.resize(21, {.3f, .5f, .2f, 1.f});
+    d.world = d.keypoints;
+    tracker.configure(cfg);
+    tracker.update({d});
+    cfg.arrival_seconds = 1. / 30.;
+    tracker.configure(cfg);
+    for(auto& p : d.keypoints) p.x += .08f;
+    d.keypoints[4].x = .98f;
+    d.keypoints[4].z = 1.f;
+    d.world[4].x = 1.f;
+    tracker.update({d});
+    REQUIRE(tracker.tracks().size() == 1);
+    const auto& t = tracker.tracks()[0];
+    CHECK(t.kpts_smooth[4].score == 0.f);
+    CHECK(t.kpts_smooth[4].x < .4f);
+    CHECK(t.kpts_smooth[4].z == .2f);
+    CHECK(t.world_smooth[4].score == 0.f);
+    CHECK(t.world_smooth[4].x < .4f);
+    CHECK(t.kpts_smooth[5].score == 1.f);
+    d.keypoints[4] = d.keypoints[5];
+    cfg.arrival_seconds = 2. / 30.;
+    tracker.configure(cfg);
+    tracker.update({d});
+    CHECK(t.kpts_smooth[4].score == 1.f);
+    CHECK(t.kpts_smooth[4].x < .4f);
+  }
+}
+
+TEST_CASE("Dense face motion gate reuses memory and resets after a gap", "[pose][gate]")
+{
+  Onnx::JointGate gate;
+  std::vector<OnnxModels::PoseKeypoint> face(478, {.2f,.2f,0.f,1.f}), world;
+  auto step = [&](double time) { gate.apply(face, world, time, 1.7f, 6.f, {}); };
+  step(0.);
+  AllocCounter::begin(1);
+  for(int i = 1; i <= 24; ++i)
+  {
+    face[7] = {.91f, .2f, 0.f, 1.f};
+    step(i / 120.);
+  }
+  const int allocations = AllocCounter::end();
+  CHECK(allocations == 0);
+  CHECK(face[7].confidence == 1.f); // sustained motion must reacquire
+  face[7].x = .1f;
+  step(.21);
+  CHECK(face[7].confidence == 0.f);
+  face[7] = {.1f, .2f, 0.f, 1.f};
+  step(1.);
+  CHECK(face[7].confidence == 1.f);
+}
+
+TEST_CASE("SimCC support distinguishes a mode from saturation and competing peaks", "[pose][gate]")
+{
+  using namespace Onnx::RTMPose::SimCC;
+  float x[]{0.f, .1f, .6f, .5f, .2f, 0.f, 0.f, 0.f};
+  float y[]{0.f, 0.f, 0.f, .4f, .3f, 0.f, 0.f, 0.f};
+  auto decodeOne = [&] { return decode(x, y, 1, 8, 8, 4, 4, 2.f, true, true).front(); };
+  CHECK(decodeOne().confidence == .4f);
+  x[2] = 4.f;
+  y[3] = 2.f;
+  CHECK(decode(x, y, 1, 8, 8, 4, 4, 2.f, true, true, 4.f).front().confidence == .5f);
+  x[2] = .6f;
+  y[3] = .4f;
+  x[6] = .6f;
+  CHECK(decodeOne().confidence == 0.f);
+  x[6] = 0.f;
+  x[0] = .8f;
+  CHECK(decodeOne().confidence == 0.f);
+  CHECK(decode(x, y, 1, 8, 8, 4, 4, 2.f, true).front().confidence == .4f);
+}

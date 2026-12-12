@@ -137,7 +137,7 @@ void decodeLandmark(
     std::span<Ort::Value> outspan, int mw, int mh, float min_conf,
     std::vector<LandmarkKp>& kps, std::vector<LandmarkKp>* world = nullptr,
     bool crop_padded = false, const HmrSink& hmr = {}, float* instance_score = nullptr,
-    bool peak_scores = false)
+    bool peak_scores = false, bool validate = false, float peak_scale = 1.f)
 {
   kps.clear();
   if(instance_score)
@@ -288,6 +288,8 @@ void decodeLandmark(
       Onnx::RTMPose::OutputFormat fmt;
       auto config = Onnx::RTMPose::detectConfig(outspan, &fmt);
       config.peak_score = role.cigpose || peak_scores;
+      config.validate_peaks = validate;
+      config.peak_scale = peak_scale;
       config.input_width = mw;
       config.input_height = mh;
       std::optional<Onnx::RTMPose::PoseResult> r;
@@ -584,6 +586,14 @@ void decodeLandmark(
 }
 } // namespace
 
+// Inverse affine mapping identifies both whole-frame letterbox padding and
+// off-image regions in a rotated detector crop. Do not count them as evidence.
+static float mappedConfidence(float score, Onnx::Vec2 p, float w, float h, bool validate)
+{
+  if(validate && !(p.x >= 0.f && p.x < w && p.y >= 0.f && p.y < h)) return 0.f;
+  return score;
+}
+
 float PoseDetector::landmarkKeypoints(
     const Onnx::ModelRole& role, const Onnx::ImageView& src,
     const Onnx::Affine& M, std::vector<PoseKeypoint>& out,
@@ -672,7 +682,7 @@ float PoseDetector::landmarkKeypoints(
       role, spec, outspan, mw, mh, static_cast<float>(inputs.min_confidence),
       kps, out_world ? &wkps : nullptr, crop_padded,
       HmrSink{&m_hmr_out, &m_trans_scratch, &m_params_scratch, &m_offset_scratch},
-      &instance_score, inputs.simcc_peaks.value);
+      &instance_score, inputs.simcc_peaks.value, inputs.validate_simcc.value, inputs.peak_scale.value);
 
   std::swap(storage, t.storage);
 
@@ -682,6 +692,7 @@ float PoseDetector::landmarkKeypoints(
   // A model with no per-joint confidence (InstantHMR: 1 = usable, 0 = not)
   // takes its instance's detector score, and reports it as the mean.
   const bool score_conf = role.kind == Onnx::ModelKind::InstantHmr;
+  const bool validate = inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose;
   const float cs = std::clamp(det_score, 0.f, 1.f);
 
   // Map model-pixel keypoints back through M -> image-normalized [0,1].
@@ -691,7 +702,7 @@ float PoseDetector::landmarkKeypoints(
   for(const auto& k : kps)
   {
     const Onnx::Vec2 p = Onnx::ROI::applyAffine(M, k.x, k.y);
-    const float c = score_conf ? k.conf * cs : k.conf;
+    const float c = mappedConfidence(score_conf ? k.conf * cs : k.conf, p, iw, ih, validate);
     out.push_back({p.x / iw, p.y / ih, k.z, c});
     sum_conf += c;
   }
@@ -704,7 +715,7 @@ float PoseDetector::landmarkKeypoints(
   }
   if(out_world && role.kind == Onnx::ModelKind::BlazePoseLandmark)
     projectBlazeWorld(*out_world, M);
-  if(score_conf)
+  if(score_conf || (validate && crop_padded))
     return sum_conf > 0.f ? cs : -1.f; // every joint unusable: no pose
   // A model's own instance score (BlazePose's pose presence) over the joints'.
   if(instance_score >= 0.f)
@@ -772,6 +783,7 @@ void PoseDetector::runLandmarkBatch(
     return i < m_roi_scores.size() ? std::clamp(m_roi_scores[i], 0.f, 1.f) : 1.f;
   };
   const bool score_conf = role.kind == Onnx::ModelKind::InstantHmr;
+  const bool validate = inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose;
 
   // Same mapping as landmarkKeypoints (keep the two in step).
   auto pushFromKps = [&](const std::vector<LandmarkKp>& kps,
@@ -786,11 +798,11 @@ void PoseDetector::runLandmarkBatch(
     for(const auto& k : kps)
     {
       const Onnx::Vec2 p = Onnx::ROI::applyAffine(M, k.x, k.y);
-      const float c = score_conf ? k.conf * det_score : k.conf;
+      const float c = mappedConfidence(score_conf ? k.conf * det_score : k.conf, p, iw, ih, validate);
       pose.keypoints.push_back({p.x / iw, p.y / ih, k.z, c});
       sum += c;
     }
-    if(score_conf && sum <= 0.f)
+    if((score_conf || validate) && sum <= 0.f)
       return; // every joint unusable: no pose
     // No pixel scaling or translation for metric coordinates.
     pose.world.reserve(wkps.size());
@@ -802,7 +814,7 @@ void PoseDetector::runLandmarkBatch(
     pose.translation = m_trans_scratch;
     pose.body_params = m_params_scratch;
     pose.rig_offset = m_offset_scratch;
-    pose.mean_confidence = score_conf               ? det_score
+    pose.mean_confidence = (score_conf || validate) ? det_score
                            : instance_score >= 0.f ? instance_score
                                                    : sum / pose.keypoints.size();
     m_instances.push_back(std::move(pose));
@@ -1039,7 +1051,7 @@ void PoseDetector::runLandmarkBatch(
         static_cast<float>(inputs.min_confidence), kps, &wkps,
         /*crop_padded=*/true,
         HmrSink{&m_hmr_out, &m_trans_scratch, &m_params_scratch, &m_offset_scratch},
-        &instance_score, inputs.simcc_peaks.value);
+        &instance_score, inputs.simcc_peaks.value, inputs.validate_simcc.value, inputs.peak_scale.value);
     pushFromKps(
         kps, wkps, Onnx::ROI::rectToAffine(rois[b], mw, mh), roiScore(b),
         instance_score, static_cast<int>(b));

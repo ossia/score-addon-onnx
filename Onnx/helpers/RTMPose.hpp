@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <optional>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -78,6 +79,8 @@ struct PoseResult
 struct Config
 {
   bool peak_score = false;
+  bool validate_peaks = false;
+  float peak_scale = 1.f;
   int num_keypoints = COCO_NUM_KEYPOINTS;
   int input_width = 192;
   int input_height = 256;
@@ -91,6 +94,19 @@ struct Config
 namespace SimCC
 {
 
+// An endpoint often represents a clipped or unconstrained distribution. A
+// second, nearly equal peak well outside the winning mode is ambiguous. This
+// is a reliability heuristic, not part of MMPose's raw peak definition.
+inline float peakSupport(const float* bins, int n, int best, float peak)
+{
+  if(best == 0 || best == n - 1 || !std::isfinite(peak)) return 0.f;
+  const int radius = std::max(2, n / 16);
+  float other = -std::numeric_limits<float>::infinity();
+  for(int i = 0; i < n; ++i)
+    if(std::abs(i - best) > radius) other = std::max(other, bins[i]);
+  return std::clamp((peak - other) / std::max(.001f, .2f * std::abs(peak)), 0.f, 1.f);
+}
+
 // Decode SimCC output to keypoints
 // simcc_x: [num_kpts, bins_x] - classification logits for x coordinate
 // simcc_y: [num_kpts, bins_y] - classification logits for y coordinate
@@ -102,7 +118,8 @@ inline std::vector<Keypoint> decode(
     int bins_y,
     int input_width,
     int input_height,
-    float split_ratio = 2.0f, bool peak_score = false)
+    float split_ratio = 2.0f, bool peak_score = false, bool validate = false,
+    float peak_scale = 1.f)
 {
   // Degenerate shapes (e.g. a dynamic dim that didn't resolve) must not allocate
   // a huge/negative vector or index out of bounds.
@@ -149,18 +166,20 @@ inline std::vector<Keypoint> decode(
     keypoints[k].x = std::clamp(x_coord, 0.0f, 1.0f);
     keypoints[k].y = std::clamp(y_coord, 0.0f, 1.0f);
 
-    // Confidence from sigmoid of max logits
-    // Use geometric mean of x and y confidences
+    const float support = validate
+        ? std::min(peakSupport(x_logits, bins_x, max_idx_x, max_val_x),
+                   peakSupport(y_logits, bins_y, max_idx_y, max_val_y)) : 1.f;
     if(peak_score)
     {
       // CIGPose / MMPose get_simcc_maximum. A flat zero response
       // means no evidence, not sigmoid(0) = 50% confidence.
-      keypoints[k].confidence = std::clamp(std::min(max_val_x, max_val_y), 0.f, 1.f);
+      keypoints[k].confidence = support * std::clamp(
+          std::min(max_val_x, max_val_y) / std::max(peak_scale, .001f), 0.f, 1.f);
       continue;
     }
     float conf_x = 1.0f / (1.0f + std::exp(-max_val_x));
     float conf_y = 1.0f / (1.0f + std::exp(-max_val_y));
-    keypoints[k].confidence = std::sqrt(conf_x * conf_y);
+    keypoints[k].confidence = support * std::sqrt(conf_x * conf_y);
   }
 
   return keypoints;
@@ -301,7 +320,7 @@ inline bool processOutput(
         config.simcc_bins_y,
         config.input_width,
         config.input_height,
-        config.split_ratio, config.peak_score);
+        config.split_ratio, config.peak_score, config.validate_peaks, config.peak_scale);
 
     // RTMW3D: a third simcc_z [1, K, bins_z] head carrying root-relative
     // depth. Decode validated against the real rtmw3d-l export + the rtmlib

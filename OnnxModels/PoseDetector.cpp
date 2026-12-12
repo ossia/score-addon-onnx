@@ -260,6 +260,8 @@ void PoseDetector::resetTracking()
   resetSmoothers(); // 2D + 3D filters and the confidence-hold history
   m_box_smoother.reset();
   m_tracker.reset();
+  m_joint_gate.reset();
+  m_follow_seen = -1.;
   m_window_count = 0;
   m_primary_id = -1;
   m_lost_frames = 0;
@@ -441,7 +443,8 @@ void PoseDetector::passthrough(const Onnx::ImageView& src)
     m_box_smoother.reset();
     m_tracking = false;
     m_window_count = 0;
-    m_primary_id = -1;
+    m_joint_gate.reset();
+    if(!waitingForTarget()) m_primary_id = -1;
     m_last_keypoints.clear();
     m_last_single_pose.reset();
     m_hold_frames = 0;
@@ -535,14 +538,9 @@ void PoseDetector::operator()()
 
   // Treat each changed texture as fresh. Timestamp its arrival before inference;
   // neither a nominal camera fps nor image content is a frame clock.
-  double time = 0.;
-  if(inputs.temporal_method.value != Onnx::Temporal::Method::Off
-     || (inputs.smoothing.value && inputs.smoothing_amount.value > 1.f))
-  {
-    using Clock = std::chrono::steady_clock;
-    static const auto origin = Clock::now();
-    time = std::chrono::duration<double>(Clock::now() - origin).count();
-  }
+  using Clock = std::chrono::steady_clock;
+  static const auto origin = Clock::now();
+  const double time = std::chrono::duration<double>(Clock::now() - origin).count();
   onFreshFrame(time);
 }
 
@@ -820,7 +818,7 @@ void PoseDetector::processFrame(double time)
         rect = m_prev_roi;
       else if(!raw_roi)
         rect = smoothRoi(rect);
-      if(anchored && !hasCropDetail(src, rect))
+      if((anchored || inputs.joint_gate.value) && !hasCropDetail(src, rect))
       {
         m_tracking = false;
         if(from_tracking)

@@ -5,6 +5,34 @@
 namespace OnnxModels
 {
 
+static std::span<const Onnx::Skel::Bone> gateEdges(const Onnx::ModelRole& role, size_t n)
+{
+  using namespace Onnx::Skel;
+  if(n == 21) return hand21_bones;
+  if(n == 68) return dlib68_bones;
+  if(n == 70) return mhr70_bones;
+  if(n == 133 || (n == 17 && role.domain != Onnx::ModelDomain::Animal))
+    return coco17_bones;
+  return {}; // robust translation and joint velocity still work on arbitrary meshes
+}
+
+// A retained pose is usable as a control, not a new observation.
+static void clearEvidence(DetectedPose& p)
+{
+  p.mean_confidence = 0.f;
+  for(auto& k : p.keypoints) k.confidence = 0.f;
+  for(auto& k : p.world) k.confidence = 0.f;
+}
+
+bool PoseDetector::waitingForTarget() const
+{
+  return inputs.track_ids.value && inputs.primary_selection.value == PrimarySelection::Follow
+         && inputs.follow_grace.value > 0 && m_follow_seen >= 0.
+         && m_follow_layout == int(inputs.skeleton_type.value)
+         && m_arrival_seconds >= m_follow_seen
+         && m_arrival_seconds - m_follow_seen <= .001 * inputs.follow_grace.value;
+}
+
 // Death gate: on a no-detection frame, age the multi-instance tracker.
 // update({}) predicts every track forward (Kalman) and advances
 // time_since_update, so the death sweep (max_age) fires and a track surviving a
@@ -66,6 +94,8 @@ bool PoseDetector::reEmitCoasted(PoseWorkflow draw)
       p.box = {bb.cx - bb.w * 0.5f, bb.cy - bb.h * 0.5f, bb.w, bb.h};
     p.mean_confidence = tk.score;
     p.track_id = tk.id;
+    if(inputs.joint_gate.value)
+      clearEvidence(p);
     m_instances.push_back(std::move(p));
   }
   if(m_instances.empty())
@@ -85,6 +115,12 @@ void PoseDetector::coastOrPassthrough(
     ageTracker();
     if(reEmitCoasted(draw))
       return;
+    if(waitingForTarget())
+    {
+      m_instances.clear();
+      emitInstances(draw, false);
+      return;
+    }
   }
   passthrough(src);
 }
@@ -100,10 +136,12 @@ void PoseDetector::holdOrPassthrough(const Onnx::ImageView& src)
     ++m_hold_frames;
     ++m_lost_frames; // still counts toward passthrough's sustained-loss reset
     outputs.detection.value = m_last_single_pose;
+    if(inputs.joint_gate.value)
+      clearEvidence(*outputs.detection.value);
     // The held pose's mesh is still in its slot (a hold evaluates nothing).
     drawSkeleton(*m_last_single_pose, m_last_single_draw, m_single_mesh);
     generateGeometryOutput(
-        *m_last_single_pose, m_last_single_draw, m_single_mesh);
+        *outputs.detection.value, m_last_single_draw, m_single_mesh);
     // Keep m_had_detection true: a held subject should re-acquire at the lenient
     // (exit) detector threshold, not snap back to the strict enter threshold.
     return;
@@ -161,6 +199,12 @@ void PoseDetector::smooth3D(DetectedPose& pose, bool weight_world_visibility)
 
 void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold, bool weight_world_visibility)
 {
+  if(inputs.joint_gate.value)
+    m_joint_gate.apply(pose.keypoints, pose.world, m_arrival_seconds,
+                       float(m_frame_w) / std::max(1, m_frame_h), inputs.joint_speed.value,
+                       gateEdges(m_landmark_role, pose.keypoints.size()));
+  else
+    m_joint_gate.reset();
   m_temporal.add(pose.track_id, pose.keypoints, pose.world);
   m_lost_frames = 0; // we have a pose this frame
   if(!inputs.smoothing.value)
@@ -463,7 +507,8 @@ void PoseDetector::runMultiInstance(
         m_kp_scratch.push_back({k.x, k.y, k.z, k.score});
       const Onnx::ROI::Rect r
           = roiRectFromKeypoints(draw, m_kp_scratch, W, H, mw, mh);
-      if(rectValid(r, W, H, hands) && static_cast<int>(m_rois.size()) < max_inst)
+      if(rectValid(r, W, H, hands) && static_cast<int>(m_rois.size()) < max_inst
+         && (!inputs.joint_gate.value || hasCropDetail(src, r)))
       {
         m_rois.push_back(r);
         m_roi_scores.push_back(1.f); // a tracking ROI has no detector score
@@ -514,11 +559,9 @@ void PoseDetector::runMultiInstance(
       if(!rectValid(r, W, H, hands))
         continue;
       if(bounded)
-      {
         refreshOrientation(r, role, m_orientation, std::span(m_windows).first(m_window_count));
-        if(!hasCropDetail(src, r))
-          continue;
-      }
+      if((bounded || inputs.joint_gate.value) && !hasCropDetail(src, r))
+        continue;
       // A hand already tracked: its landmark ROI is the better crop.
       const bool covered = std::any_of(
           m_rois.begin(), m_rois.begin() + n_tracked,
@@ -540,6 +583,19 @@ void PoseDetector::runMultiInstance(
   }
 
   runLandmarkBatch(role, draw, src, m_rois); // batched if the model allows
+
+  // When separating SimCC instance and joint evidence, associate the
+  // detector-anchored window, not an extent that collapses when only a few
+  // peaks survive. Keep the same center and undo top-down crop padding.
+  if(inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose)
+  {
+    for(size_t i = 0; i < m_instances.size(); ++i)
+    {
+      const auto& r = m_rois[m_instance_roi[i]];
+      const float w = r.w / (1.25f * W), h = r.h / (1.25f * H);
+      m_instances[i].box = {r.cx / W - .5f * w, r.cy / H - .5f * h, w, h};
+    }
+  }
 
   // m_instance_roi still addresses this batch here, before filtering,
   // association, remapping and rendering. Never feed a held pose back in.
@@ -718,6 +774,10 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     // Plausibility gates (anti-jitter). Each is independent so methods can be
     // A/B-compared; defaults reproduce the pre-gate baseline.
     cfg.motion_gate = inputs.motion_gate.value;
+    cfg.gate_relax_on_reid = inputs.reid_override.value;
+    cfg.joint_speed = inputs.joint_gate.value ? float(inputs.joint_speed.value) : 0.f;
+    cfg.aspect = float(m_frame_w) / std::max(1, m_frame_h);
+    cfg.edges = gateEdges(m_landmark_role, m_instances.empty() ? 0 : m_instances.front().keypoints.size());
     cfg.max_speed = std::max(0.01f, static_cast<float>(inputs.max_speed.value));
     cfg.birth_gate = inputs.birth_gate.value;
     cfg.strict_confirm = inputs.strict_confirm.value;
@@ -815,14 +875,24 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     {
       const int id = (i < ids.size()) ? ids[i] : -1;
       m_instances[i].track_id = id;
-      if (id >= 0)
-        m_temporal.add(id, m_instances[i].keypoints, m_instances[i].world);
-      if(id < 0 || !inputs.smoothing.value)
+      if(id < 0)
         continue;
       for(const auto& tk : m_tracker.tracks())
       {
         if(tk.id != id)
           continue;
+        auto& pose = m_instances[i];
+        if(cfg.joint_speed > 0.f)
+        {
+          auto copy = [](auto& dst, const auto& src) {
+            for(size_t j = 0; j < std::min(dst.size(), src.size()); ++j)
+              dst[j] = {src[j].x, src[j].y, src[j].z, src[j].score};
+          };
+          copy(pose.keypoints, tk.kpts);
+          copy(pose.world, tk.gated_world);
+        }
+        m_temporal.add(id, pose.keypoints, pose.world);
+        if(!inputs.smoothing.value) break;
         const auto& shown = tk.display.points.empty() ? tk.kpts_smooth : tk.display.points;
         if(shown.size() == m_instances[i].keypoints.size())
           for(size_t k = 0; k < shown.size(); ++k)
@@ -891,9 +961,35 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     for(auto& pose : m_instances)
       remapPose(pose);
 
-  const int primary = selectPrimary(
+  int primary = selectPrimary(
       m_instances, inputs.primary_selection.value, inputs.subject_id.value, m_primary_id);
-  m_primary_id = primary < 0 ? -1 : m_instances[primary].track_id;
+  // A competing detection is not evidence that the primary has returned.
+  // Never feed a held/predicted primary into Poses, association or the filters.
+  const bool follow = inputs.primary_selection.value == PrimarySelection::Follow
+                      && inputs.track_ids.value && inputs.follow_grace.value > 0;
+  const bool missing = !do_track || std::none_of(m_instances.begin(), m_instances.end(),
+      [this](const auto& p) { return p.track_id == m_primary_id; });
+  const bool waiting = missing && waitingForTarget();
+  if(waiting || (follow && !do_track)) primary = -1;
+  if(!waiting) m_primary_id = primary < 0 ? -1 : m_instances[primary].track_id;
+  if(follow && primary >= 0)
+  {
+    const auto& current = m_instances[primary];
+    const double dt = m_arrival_seconds - m_follow_seen;
+    m_follow_vx = m_follow_vy = 0.f;
+    if(m_follow_seen >= 0. && current.track_id == m_follow_pose.track_id && dt > 0. && dt < .2)
+    {
+      const auto& a = m_follow_pose.box;
+      const auto& b = current.box;
+      m_follow_vx = float((b.x - a.x + .5f * (b.w - a.w)) / dt);
+      m_follow_vy = float((b.y - a.y + .5f * (b.h - a.h)) / dt);
+    }
+    m_follow_pose = current;
+    m_follow_seen = m_arrival_seconds;
+    m_follow_layout = int(inputs.skeleton_type.value);
+  }
+  else if(!waiting)
+    m_follow_seen = -1.;
   drawAllSkeletons(draw, primary);
 
   outputs.poses.value = m_instances;
@@ -905,6 +1001,20 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     generateGeometryOutput(
         m_instances[primary], draw,
         m_inst_mesh[primary]); // fills outputs.geometry
+  }
+  else if(waiting && inputs.target_loss.value != TargetLoss::Blank)
+  {
+    outputs.detection.value = m_follow_pose;
+    auto& held = *outputs.detection.value;
+    clearEvidence(held);
+    const float dt = inputs.target_loss.value == TargetLoss::Predict
+                         ? std::min(.1f, float(m_arrival_seconds - m_follow_seen)) : 0.f;
+    const float dx = std::clamp(dt * m_follow_vx, -.15f, .15f);
+    const float dy = std::clamp(dt * m_follow_vy, -.15f, .15f);
+    held.box.x += dx;
+    held.box.y += dy;
+    for(auto& k : held.keypoints) { k.x += dx; k.y += dy; }
+    generateGeometryOutput(held, draw);
   }
   else
   {

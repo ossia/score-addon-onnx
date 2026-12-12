@@ -144,6 +144,7 @@ enum class PoseRenderMode
 };
 
 // The single-pose outlets can follow a subject without modifying association.
+enum class TargetLoss { Blank, Hold, Predict };
 enum class PrimarySelection { Confidence, Largest, Follow, TrackID };
 enum class CropOrientation { Auto, Detector, Inverted };
 
@@ -198,6 +199,7 @@ enum class KeypointOutputFormat
   MeshVertices,
   WorldXYZConfidence, // Fixed (metric x, y, z, confidence) for every world joint.
   XYConfidence, // Fixed x,y,confidence for every joint, including weak ones.
+  XYZConfidence, // Fixed screen x,y, model z and confidence (including RTMW3D).
   // No triangles + smooth normals format: score's mesh objects recompute
   // normals from the soup.
 };
@@ -431,17 +433,16 @@ public:
       halp_meta(
           description,
           "Reject an id->detection match that is an implausible jump: None, "
-          "MaxSpeed (an id can't cross the frame in one step), or Mahalanobis "
-          "(Kalman gating distance, gap-aware). An appearance/ReID match can "
-          "still re-acquire across the gate.");
+          "MaxSpeed (observed center speed), or Mahalanobis "
+          "(Kalman gating distance, gap-aware). Use Joint Gate for individual landmarks.");
     } motion_gate;
 
     struct : halp::hslider_f32<"Max Speed", halp::range{0.25, 6., 2.}>
     {
       halp_meta(
           description,
-          "MaxSpeed gate budget: max per-frame center move, in units of the "
-          "track's box size (scaled by how long it was lost). Lower = stricter.");
+          "Maximum center displacement in box sizes per 1/30 second, "
+          "scaled by measured time since last observation. Lower = stricter.");
     } max_speed;
 
     struct : halp::toggle<"Birth Gate">
@@ -638,6 +639,38 @@ public:
           "Detector retains detector alignment; Inverted adds a half-turn. Does not rotate camera-conditioned 3D or MediaPipe crops.");
     } crop_orientation;
 
+    struct : halp::toggle<"Joint Gate">
+    {
+      halp_meta(description, "Reject isolated landmark jumps before smoothing. Works with or without Track IDs. Rejected joints have zero confidence.");
+      bool value = false;
+    } joint_gate;
+    struct : halp::hslider_f32<"Joint Speed", halp::range{0.5, 20., 6.}>
+    {
+      halp_meta(description, "Joint Gate: approximate subject sizes per second relative to subject motion. Lower rejects more fast gestures.");
+    } joint_speed;
+    struct : halp::toggle<"Re-ID Overrides Gate">
+    {
+      halp_meta(description, "Allow a strong appearance match to bypass the track motion gate, not the joint gate.");
+      bool value = true;
+    } reid_override;
+    struct : halp::enum_t<TargetLoss, "Target Loss">
+    {
+      halp_meta(description, "Follow only: blank the primary outputs, hold, or extrapolate screen position while waiting. Held and predicted samples have zero confidence.");
+    } target_loss;
+    struct : halp::spinbox_i32<"Follow Grace (ms)", halp::range{0, 2000, 0}>
+    {
+      halp_meta(description, "How long Follow waits for a missing ID before selecting another. Zero switches immediately.");
+    } follow_grace;
+    struct : halp::toggle<"Validate SimCC">
+    {
+      halp_meta(description, "Reject padded or saturated coordinates, discount competing peaks, and use detector evidence for instance scores. Combine with SimCC Peak Scores for raw peak exports.");
+      bool value = false;
+    } validate_simcc;
+    struct : halp::hslider_f32<"SimCC Peak Scale", halp::range{0.1, 10., 1.}>
+    {
+      halp_meta(description, "Raw peak corresponding to full confidence, before clipping. Only affects peak scores. Use 1 for native MMPose scores.");
+    } peak_scale;
+
   } inputs;
 
   struct
@@ -728,8 +761,8 @@ public:
         halp::item<&ins::primary_selection> primary_selection;
         halp::item<&ins::subject_id> subject_id;
         halp::item<&ins::preview_primary> preview_primary;
-        halp::item<&ins::simcc_peaks> simcc_peaks;
-        halp::item<&ins::crop_orientation> crop_orientation;
+        halp::item<&ins::target_loss> target_loss;
+        halp::item<&ins::follow_grace> follow_grace;
         halp::item<&ins::max_instances> max_instances;
         halp::item<&ins::track_memory> track_memory;
         halp::item<&ins::hold_frames> hold_frames;
@@ -743,6 +776,10 @@ public:
         halp_meta(layout, halp::layouts::vbox)
         halp::item<&ins::track_roi> track_roi;
         halp::item<&ins::detector_cadence> detector_cadence;
+        halp::item<&ins::crop_orientation> crop_orientation;
+        halp::item<&ins::simcc_peaks> simcc_peaks;
+        halp::item<&ins::validate_simcc> validate_simcc;
+        halp::item<&ins::peak_scale> peak_scale;
       } roi;
 
       halp::spacing sp2{.width = 12, .height = 1};
@@ -755,6 +792,9 @@ public:
         halp::item<&ins::max_speed> max_speed;
         halp::item<&ins::birth_gate> birth_gate;
         halp::item<&ins::strict_confirm> strict_confirm;
+        halp::item<&ins::reid_override> reid_override;
+        halp::item<&ins::joint_gate> joint_gate;
+        halp::item<&ins::joint_speed> joint_speed;
       } gates;
     } tracking_tab;
 
@@ -1131,6 +1171,12 @@ private:
   std::array<LandmarkWindow, 16> m_windows{};
   int m_window_count{};
   int m_primary_id{-1};
+  Onnx::JointGate m_joint_gate;
+  DetectedPose m_follow_pose{};
+  double m_follow_seen{-1.};
+  float m_follow_vx{}, m_follow_vy{};
+  int m_follow_layout{-1};
+  bool waitingForTarget() const;
   int m_frame_w{}, m_frame_h{};
   bool m_was_multi{}, m_was_roi{};
   CropOrientation m_orientation{};
