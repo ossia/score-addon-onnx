@@ -553,8 +553,30 @@ void PoseDetector::runMultiInstance(
       = role.kind == Onnx::ModelKind::BlazePoseLandmark
         || role.kind == Onnx::ModelKind::HandLandmark
         || role.kind == Onnx::ModelKind::FaceMeshLandmark || hand_topdown;
-  const int detect_cadence
-      = std::max(1, static_cast<int>(inputs.detector_cadence.value));
+  const int cadence = std::max(1, int(inputs.detector_cadence.value));
+  // Lock needs the original detector phase for identity recovery. Even
+  // delaying one refresh on a still pose can lose the next inversion.
+  const bool adaptive = inputs.adaptive_refresh.value && inputs.track_roi.value
+                        && inputs.primary_selection.value != PrimarySelection::Lock;
+  const bool focus = m_was_focused && m_follow_seen >= 0.;
+  const float age = float(m_arrival_seconds - m_follow_seen);
+  const auto& box = m_follow_pose.box;
+  const Onnx::ROI::Rect expected{
+      (box.x + .5f * box.w + std::clamp(m_follow_vx * std::min(.1f, age), -.12f, .12f)) * W,
+      (box.y + .5f * box.h + std::clamp(m_follow_vy * std::min(.1f, age), -.12f, .12f)) * H,
+      box.w * W, box.h * H, 0.f};
+  auto skipCrop = [&](const Onnx::ROI::Rect& r) {
+    return focus && !plausibleCrop(r, expected, age);
+  };
+  const double dt = m_arrival_seconds - m_last_multi;
+  m_last_multi = m_arrival_seconds;
+  const bool recover = m_recover || dt <= 0. || dt > .25;
+  const int detect_cadence = adaptive
+      ? refreshPeriod(cadence, m_stable_frames, m_arrival_seconds - m_last_global, recover)
+      : cadence;
+  m_recover = false;
+  if(adaptive && recover)
+    m_frames_since_detect = detect_cadence;
 
   // --- Gather this frame's ROIs (image px), then batch-landmark them. ---
   // m_roi_scores parallels m_rois (not m_dets: an invalid rect is skipped).
@@ -582,6 +604,8 @@ void PoseDetector::runMultiInstance(
     for (int j = 0; j < m_window_count && int(m_rois.size()) < max_inst; ++j)
     {
       const auto& win = m_windows[j];
+      if(skipCrop(win.rect))
+        continue;
       if (!supportedWindow(win, m_arrival_seconds)
           || !hasCropDetail(src, win.rect))
       {
@@ -604,6 +628,10 @@ void PoseDetector::runMultiInstance(
         m_window_count = 0;
     for(int i = 0; i < m_window_count; ++i)
     {
+      if(skipCrop(m_windows[i].rect))
+        continue;
+      if(m_rois.size() != size_t(i))
+        m_windows[m_rois.size()] = m_windows[i];
       m_rois.push_back(m_windows[i].rect);
       m_roi_scores.push_back(m_windows[i].score);
       m_roi_refine.push_back(false);
@@ -622,7 +650,7 @@ void PoseDetector::runMultiInstance(
         m_kp_scratch.push_back({k.x, k.y, k.z, k.score});
       const Onnx::ROI::Rect r
           = roiRectFromKeypoints(draw, m_kp_scratch, W, H, mw, mh);
-      if(rectValid(r, W, H, hands) && static_cast<int>(m_rois.size()) < max_inst
+      if(!skipCrop(r) && rectValid(r, W, H, hands) && static_cast<int>(m_rois.size()) < max_inst
          && (!inputs.joint_gate.value || hasCropDetail(src, r)))
       {
         m_rois.push_back(r);
@@ -645,6 +673,7 @@ void PoseDetector::runMultiInstance(
   if(detect)
   {
     m_frames_since_detect = 0;
+    m_last_global = m_arrival_seconds;
     // Merging: the whole frame and the next tiles of the rolling scan.
     m_dets = runDetector(
         m_detector_role, src, role.domain, detectorClass(), nullptr, -1.f,
@@ -659,23 +688,21 @@ void PoseDetector::runMultiInstance(
         std::move(m_dets), 0.45f, role.domain == Onnx::ModelDomain::Body ? 0.f : 0.8f);
     if(search)
     {
-      const auto& box = m_follow_pose.box;
-      const Onnx::ROI::Rect expected{(box.x + .5f * box.w) * W, (box.y + .5f * box.h) * H,
-                                     box.w * W, box.h * H, 0.f};
+      const Onnx::ROI::Rect previous{(box.x + .5f * box.w) * W, (box.y + .5f * box.h) * H,
+                                      box.w * W, box.h * H, 0.f};
       const bool supported = priority && std::any_of(
           proposed.begin(), proposed.begin() + n_tracked, [&](const LandmarkWindow& win) {
-            return roiOverlap(win.rect, expected) > .35f
+            return roiOverlap(win.rect, previous) > .35f
                    && m_arrival_seconds - win.confirmed < .001 * inputs.search_delay.value;
           });
       if(!supported)
         searchTarget(role, src);
     }
-    if(m_dets.empty() && n_tracked == 0)
-    {
-      m_window_count = 0;
-      coastOrPassthrough(draw, src);
-      return;
-    }
+    // Cull before top-K so unrelated detections cannot evict the target.
+    if(focus)
+      std::erase_if(m_dets, [&](const auto& d) {
+        return skipCrop(detectionRect(role, d, W, H));
+      });
     if (!priority && static_cast<int>(m_dets.size()) > max_inst)
     {
       std::partial_sort(
@@ -740,12 +767,15 @@ void PoseDetector::runMultiInstance(
 
   if(m_rois.empty())
   {
+    m_stable_frames = 0;
     m_window_count = 0;
     coastOrPassthrough(draw, src);
     return;
   }
 
   runLandmarkBatch(role, draw, src, m_rois); // batched if the model allows
+  bool stable = adaptive && !recover && !m_instances.empty()
+                && m_instances.size() == m_rois.size() && n_tracked == int(m_rois.size());
 
   // When separating SimCC instance and joint evidence, associate the
   // detector-anchored window, not an extent that collapses when only a few
@@ -779,9 +809,18 @@ void PoseDetector::runMultiInstance(
               j >= n_tracked,
               m_orientation,
               true))
+      {
         m_windows[m_window_count++] = win;
+        const auto& r = m_rois[j];
+        if(stable)
+          stable = win.quality >= .85f && rectClose(win.rect, r)
+                   && m_arrival_seconds - win.confirmed <= .20;
+      }
       else
+      {
+        stable = false;
         m_frames_since_detect = detect_cadence;
+      }
     }
   }
   else if (bounded && m_instances.size() == m_rois.size())
@@ -856,6 +895,27 @@ void PoseDetector::runMultiInstance(
   // A tracked subject lost on a frame without detection: detect on the next.
   if(!detect && m_instances.size() < static_cast<size_t>(n_tracked))
     m_frames_since_detect = detect_cadence;
+  if(adaptive)
+  {
+    // Hysteresis is based on observed landmarks, never held output. Keep
+    // discovery at normal cadence for models without reliable crop feedback.
+    if(stable && !priority)
+    {
+      // Keep scanning at normal cadence until *all* requested hands are
+      // present. Otherwise the first hand delays discovery of the second.
+      stable = merge && n_tracked == max_inst
+               && std::all_of(m_instances.begin(), m_instances.end(), [](const auto& p) {
+                    return p.mean_confidence >= .75f;
+                  });
+    }
+    // A duplicate removed after a global hand scan is not a loss. Only
+    // force the next pass when a tracked crop (rather than a proposal) failed.
+    m_recover = (!merge && m_instances.size() < size_t(n_tracked))
+                || m_frames_since_detect >= detect_cadence;
+    m_stable_frames = stable && !m_recover ? std::min(30, m_stable_frames + 1) : 0;
+  }
+  else
+    m_stable_frames = 0;
 
   if(m_instances.empty())
   {

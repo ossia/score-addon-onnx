@@ -605,6 +605,8 @@ float PoseDetector::landmarkKeypoints(
   m_trans_scratch.clear();
   m_params_scratch.clear();
   m_offset_scratch.clear();
+  ++m_crop_count;
+  ++m_batch_slots;
   auto& lctx = *this->ctx;
   const auto& spec = lctx.readModelSpec();
   if(spec.inputs.empty())
@@ -767,14 +769,29 @@ void PoseDetector::runLandmarkBatch(
   // On a GPU provider every change of the batch size re-plans the whole
   // graph (even back to a size seen before), so a changing person count would
   // stall the node. There the batch is padded to the largest count seen so far
-  // (grow-only, at most Max Instances). On the CPU the cost is per crop: no
+  // (normally grow-only, at most Max Instances). On the CPU the cost is per crop: no
   // padding.
   const bool pad = m_landmark_pad_batch && dynamic && !m_landmark_no_batch;
   if(pad)
+  {
+    // A transient crowd must not pad the GPU batch forever. Shrink only
+    // after sustained underuse to avoid shape churn during brief occlusions.
+    if(m_was_focused && N * 2 <= m_landmark_batch_cap)
+    {
+      if(++m_spare_frames >= 12)
+      {
+        m_landmark_batch_cap = N;
+        m_spare_frames = 0;
+      }
+    }
+    else
+      m_spare_frames = 0;
     m_landmark_batch_cap = std::clamp(std::max(m_landmark_batch_cap, N), 1, 16);
+  }
   const int NB = pad ? std::max(N, m_landmark_batch_cap) : N;
   const bool can_batch
       = NB >= 2 && !m_landmark_no_batch && (dynamic || batch_dim >= N);
+
   const float iw = src.w, ih = src.h;
 
   // Detector score per ROI (the caller fills m_roi_scores in parallel with
@@ -850,6 +867,8 @@ void PoseDetector::runLandmarkBatch(
     return;
   }
 
+  m_crop_count += N;
+  m_batch_slots += NB;
   // --- Batched: pack N crops into one [N,C,H,W] input buffer. ---
   const int CHW = 3 * mw * mh;
   m_batch_storage.resize(

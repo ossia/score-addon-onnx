@@ -410,11 +410,11 @@ inline Onnx::FloatTensor fusedAffineTensor(
 inline Onnx::FloatTensor fusedLetterboxTensor(
     const Onnx::ModelSpec::Port& port, const Onnx::ImageView& src, int mw, int mh,
     bool center, const NormSpec& ns, boost::container::vector<float>& storage,
-    Onnx::LetterboxInfo& lb_out)
+    Onnx::LetterboxInfo& lb_out, uint8_t pad = 0)
 {
   storage.resize(static_cast<size_t>(3) * mw * mh, boost::container::default_init);
   lb_out = Onnx::letterboxToTensor(
-      ns.layout, src, mw, mh, center, /*pad=*/0, ns.mean.data(),
+      ns.layout, src, mw, mh, center, pad, ns.mean.data(),
       ns.invstd.data(), storage.data());
   return finalizeTensor(
       port, storage, mw, mh, ns.layout == Onnx::TensorLayout::NhwcRgb);
@@ -635,6 +635,36 @@ inline bool supportedWindow(const LandmarkWindow& win, double now)
 {
   return win.quality >= .28f && win.confirmed >= 0. && now >= win.confirmed
          && now - win.confirmed <= (win.quality >= .65f ? 1.85 : .85);
+}
+
+// Limit retries in elapsed time *and* frequency. A passing landmark
+// inference is required; the cached rect is never an output observation.
+inline bool retryRecentCrop(double elapsed, int lost)
+{
+  return elapsed > 0. && elapsed <= .5 && lost % 2 == 1;
+}
+
+// Never lengthen cadence on acquisition, a weak crop, a discontinuity or a
+// forced refresh. The elapsed cap limits the *extension*, not the user's period.
+inline int refreshPeriod(int cadence, int stable, double elapsed, bool recover)
+{
+  if(cadence <= 1 || recover || stable < std::max(8, cadence) || elapsed < 0. || elapsed >= .20)
+    return cadence;
+  return std::min(30, 2 * cadence);
+}
+
+// Crop units are pixels, while the published primary box is normalized.
+// Allow padding and ambiguity; this is a cheap exclusion test, not association.
+inline bool plausibleCrop(
+    const Onnx::ROI::Rect& r, const Onnx::ROI::Rect& expected, float age)
+{
+  const float span = std::max(expected.w, expected.h);
+  const float scale = std::max(r.w, r.h);
+  if(!(span > 1.f) || age < 0.f || age > .35f)
+    return true;
+  const float radius = (.68f + 2.f * age) * span;
+  const float dx = r.cx - expected.cx, dy = r.cy - expected.cy;
+  return scale >= .52f * span && dx * dx + dy * dy <= radius * radius;
 }
 
 inline bool conflictingProposal(

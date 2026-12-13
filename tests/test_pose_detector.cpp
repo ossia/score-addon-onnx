@@ -2729,3 +2729,30 @@ TEST_CASE("Delayed reconstruction requires a bracket and preserves evidence", "[
     CHECK(allocations == 0);
   }
 }
+
+TEST_CASE("Detector deferral and crop retries are bounded", "[pose][gate]")
+{
+  using namespace OnnxModels;
+  CHECK(refreshPeriod(1, 30, .04, false) == 1);
+  CHECK(refreshPeriod(4, 7, .1, false) == 4);
+  CHECK(refreshPeriod(4, 8, .1, false) == 8);
+  CHECK(refreshPeriod(4, 20, .2, false) == 4);
+  CHECK(refreshPeriod(4, 20, -.1, false) == 4);
+  CHECK(refreshPeriod(4, 20, .1, true) == 4);
+  CHECK(refreshPeriod(20, 30, .1, false) == 30);
+  CHECK_FALSE(retryRecentCrop(.03, 0));
+  CHECK(retryRecentCrop(.08, 1));
+  CHECK_FALSE(retryRecentCrop(.12, 2));
+  CHECK_FALSE(retryRecentCrop(.51, 3));
+  CHECK_FALSE(retryRecentCrop(-.01, 1));
+
+  const Onnx::ROI::Rect target{1032, 779, 430, 574, 0};
+  const Onnx::ROI::Rect spectator{721, 850, 178, 237, 0};
+  CHECK(plausibleCrop(target, target, .03f));
+  CHECK(plausibleCrop({1310, 505, 380, 500, 0}, target, .04f));
+  CHECK_FALSE(plausibleCrop(spectator, target, .03f));
+  CHECK_FALSE(plausibleCrop({10, 20, 430, 574, 0}, target, .03f));
+  CHECK(plausibleCrop(spectator, target, .36f)); // let Lock evaluate a return
+  CHECK(plausibleCrop(spectator, {}, .03f));
+  CHECK(plausibleCrop(spectator, target, -.01f));
+}

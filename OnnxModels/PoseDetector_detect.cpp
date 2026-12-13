@@ -182,7 +182,7 @@ std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
   // three inferences per pass: only on the whole frame, never per tile.
   if(rows <= 1
      || (role.kind == Onnx::ModelKind::YoloxDetector
-         && m_yolox_range == YoloxRange::Unknown))
+         && !inputs.yolox_legacy.value && m_yolox_range == YoloxRange::Unknown))
     return dets;
 
   // Detector Tiles: the whole frame finds the large subjects, then overlapping
@@ -230,6 +230,7 @@ PoseDetector::detectRegion(
     return (score_thr >= 0.f) ? std::max(floor, score_thr) : floor;
   };
 
+  ++m_region_calls;
   auto& dctx = *dctx_ptr;
   const auto& spec = dctx.readModelSpec();
   if(spec.inputs.empty() || spec.inputs[0].shape.size() != 4)
@@ -425,13 +426,19 @@ PoseDetector::detectRegion(
     Onnx::LetterboxInfo lb;
     Ort::Value outs[2]{Ort::Value{nullptr}, Ort::Value{nullptr}};
     const size_t n_out = std::min<size_t>(2, spec.output_names_char.size());
+    // Older YOLOX exports predate the switch to BGR 0..255. On these a
+    // wrong BGR input can still give high scores for *other* classes, so
+    // a max-score probe cannot infer this contract. Keep it explicit.
+    const bool legacy = inputs.yolox_legacy.value;
     auto run = [&](float range) {
       Ort::Value input_value{nullptr};
       {
         auto t = fusedLetterboxTensor(
             spec.inputs[0], src, mw, mh, /*center=*/false,
-            normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {range, range, range}),
-            det_storage, lb);
+            legacy ? normMeanStd(Onnx::TensorLayout::NchwRgb,
+                                 {123.675f, 116.28f, 103.53f}, {58.395f, 57.12f, 57.375f})
+                   : normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {range, range, range}),
+            det_storage, lb, legacy ? 114 : 0);
         input_value = std::move(t.value);
         std::swap(det_storage, t.storage);
       }
@@ -441,7 +448,7 @@ PoseDetector::detectRegion(
       dctx.infer(spec, ins, std::span<Ort::Value>(outs, n_out));
     };
     run(m_yolox_range == YoloxRange::Raw ? 1.f : 255.f);
-    if(m_yolox_range == YoloxRange::Unknown)
+    if(!legacy && m_yolox_range == YoloxRange::Unknown)
     {
       if(Onnx::Detection::yoloxMaxScore(std::span<Ort::Value>(outs, n_out)) >= 0.01f)
         m_yolox_range = YoloxRange::Unit;

@@ -263,6 +263,9 @@ void PoseDetector::resetTracking()
   m_tracker.reset();
   m_joint_gate.reset();
   m_follow_seen = m_last_search = -1.;
+  m_last_crop = m_last_global = m_last_multi = -1.;
+  m_stable_frames = m_spare_frames = m_landmark_batch_cap = 0;
+  m_recover = false;
   m_lock_area = 0.f;
   m_window_count = 0;
   m_primary_id = m_challenger = -1;
@@ -571,6 +574,7 @@ try
   outputs.temporal_age.value = outputs.frame_interval.value = 0.f;
   outputs.temporal_time.value = -1.;
   m_arrival_seconds = time;
+  m_region_calls = m_crop_count = m_batch_slots = 0;
   processFrame(time);
   if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
   {
@@ -680,6 +684,14 @@ void PoseDetector::processFrame(double time)
   }
 
   const bool locked = inputs.primary_selection.value == PrimarySelection::Lock;
+  const bool focused = locked && inputs.focus_inference.value && inputs.track_roi.value;
+  if(focused != m_was_focused)
+  {
+    m_was_focused = focused;
+    m_stable_frames = m_spare_frames = m_landmark_batch_cap = 0;
+    m_recover = true;
+    m_frames_since_detect = inputs.detector_cadence.value;
+  }
   if(locked != m_was_locked || (locked && time < m_follow_seen))
   {
     m_was_locked = locked;
@@ -698,6 +710,8 @@ void PoseDetector::processFrame(double time)
     m_window_count = 0;
     m_have_prev_roi = m_tracking = false;
     m_roi_smoother.reset();
+    m_last_crop = -1.;
+    m_stable_frames = 0;
     m_frames_since_detect = 0;
   }
 
@@ -761,6 +775,11 @@ void PoseDetector::processFrame(double time)
                            && (bounded || role.kind == Onnx::ModelKind::BlazePoseLandmark
                                || role.kind == Onnx::ModelKind::HandLandmark
                                || role.kind == Onnx::ModelKind::FaceMeshLandmark);
+    const bool adaptive = can_track && inputs.adaptive_refresh.value;
+    const bool retry_crop = adaptive && (role.kind == Onnx::ModelKind::FaceMeshLandmark
+                                          || role.kind == Onnx::ModelKind::BlazePoseLandmark);
+    if(!retry_crop || time <= m_last_crop)
+      m_last_crop = -1.;
     // A subject the tracked ROI lost is re-detected on the same frame instead
     // of blanking it: a fast hand or body outruns its previous-frame crop now
     // and then.
@@ -769,6 +788,7 @@ void PoseDetector::processFrame(double time)
     {
       Onnx::ROI::Rect rect;
       bool from_tracking = false;
+      bool retry = false;
       Onnx::Vec2 anchorSize{};
       m_landmark_score = 1.f; // a tracking ROI has no detector score
       if (attempt == 0 && can_track && m_tracking
@@ -793,6 +813,19 @@ void PoseDetector::processFrame(double time)
           if(bounded)
             ++m_frames_since_detect;
         }
+      }
+      // A hand across a face can suppress the global face detector for
+      // longer than the mesh. Retry the last *successful* crop on a later
+      // frame, never twice on the failed input. Only a fresh passing pose
+      // is published. Do not coast, extend the deadline or skip detection
+      // indefinitely if the subject has actually left.
+      if(retry_crop && attempt == 0 && !m_tracking && m_last_crop >= 0.
+         && retryRecentCrop(time - m_last_crop, m_lost_frames)
+         && hasCropDetail(src, m_good_crop))
+      {
+        rect = m_good_crop;
+        from_tracking = true;
+        retry = true;
       }
       if(!from_tracking)
       {
@@ -890,10 +923,10 @@ void PoseDetector::processFrame(double time)
       // smoothed downstream). The smoother then holds nothing of it: reset, so
       // a later detection starts from its own rect, not from the last one.
       const bool raw_roi
-          = anchored || (from_tracking && role.kind == Onnx::ModelKind::HandLandmark);
+          = anchored || retry || (from_tracking && role.kind == Onnx::ModelKind::HandLandmark);
       if(raw_roi)
         m_roi_smoother.reset();
-      if(from_tracking && m_have_prev_roi && rectClose(rect, m_prev_roi))
+      if(from_tracking && !retry && m_have_prev_roi && rectClose(rect, m_prev_roi))
         rect = m_prev_roi;
       else if(!raw_roi)
         rect = smoothRoi(rect);
@@ -910,6 +943,11 @@ void PoseDetector::processFrame(double time)
       const Onnx::Affine M = Onnx::ROI::rectToAffine(rect, mw, mh);
       found = runLandmark(role, draw, src, M, /*track_id=*/-1, /*crop_padded=*/true,
                           /*hold_on_miss=*/!from_tracking);
+      if(found && retry_crop)
+      {
+        m_good_crop = rect;
+        m_last_crop = time;
+      }
       if(anchored && found)
       {
         auto& window = m_windows[0];

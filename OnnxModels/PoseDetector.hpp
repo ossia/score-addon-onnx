@@ -618,7 +618,7 @@ public:
     {
       halp_meta(description, "Track IDs: select Detection and Geometry by confidence, "
           "largest box, follow the largest with size hysteresis, or require a specific ID. "
-          "Lock acquires the largest subject and requires compatible position and size to reacquire. Switch modes to release. Poses includes all tracks.");
+          "Lock acquires the largest subject and requires compatible position and size to reacquire. Switch modes to release. Poses includes all tracks unless Focus Inference is enabled.");
     } primary_selection;
     struct : halp::spinbox_i32<"Subject ID", halp::range{0, 1000000, 1}>
     {
@@ -715,6 +715,21 @@ public:
     {
       halp_meta(description, "Local Redetection with Landmark Priority: wait this long after detector confirmation while landmarks still support the crop. Missing crops retry immediately.");
     } search_delay;
+    struct : halp::toggle<"Adaptive Refresh">
+    {
+      halp_meta(description, "Track ROI: outside Lock, defer periodic detection for stable Priority or fully occupied hand crops. Retry recent FaceMesh and BlazePose crops on loss. Discovery of new subjects may take longer.");
+      bool value = false;
+    } adaptive_refresh;
+    struct : halp::toggle<"Focus Inference">
+    {
+      halp_meta(description, "Two-stage Lock with Track ROI: after acquisition skip unrelated landmark crops. Poses and native outlets will omit bystanders. Leave off for multi-person mappings.");
+      bool value = false;
+    } focus_inference;
+    struct : halp::toggle<"YOLOX Legacy RGB">
+    {
+      halp_meta(description, "Raw YOLOX grids only: RGB ImageNet normalization with 114 padding (legacy COCO exports). Off: probe BGR unit/raw.");
+      bool value = false;
+    } yolox_legacy;
 
   } inputs;
 
@@ -784,6 +799,7 @@ public:
       halp::item<&ins::model> model;
       halp::item<&ins::det_model> det_model;
       halp::item<&ins::detector_tiles> detector_tiles;
+      halp::item<&ins::yolox_legacy> yolox_legacy;
       halp::item<&ins::workflow> workflow;
       halp::item<&ins::detection_class> detection_class;
       halp::item<&ins::class_file> class_file;
@@ -832,6 +848,8 @@ public:
         halp::item<&ins::local_redetection> local_redetection;
         halp::item<&ins::search_delay> search_delay;
         halp::item<&ins::lock_span> lock_span;
+        halp::item<&ins::adaptive_refresh> adaptive_refresh;
+        halp::item<&ins::focus_inference> focus_inference;
       } roi;
 
       halp::spacing sp2{.width = 12, .height = 1};
@@ -1248,6 +1266,12 @@ private:
   int m_primary_id{-1};
   bool m_was_locked{};
   double m_last_search{-1.};
+  double m_last_global{-1.}, m_last_multi{-1.}, m_last_crop{-1.};
+  Onnx::ROI::Rect m_good_crop{};
+  int m_stable_frames{}, m_spare_frames{};
+  bool m_recover{}, m_was_focused{};
+  // Per-input work counters for replay, including refinement passes.
+  int m_region_calls{}, m_crop_count{}, m_batch_slots{};
   float m_lock_area{};
   int lockedPrimary() const;
   void searchTarget(const Onnx::ModelRole&, const Onnx::ImageView&);

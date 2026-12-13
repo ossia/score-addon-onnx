@@ -15,6 +15,10 @@
 //   ONNX_TEST_POSE_BENCH_WORLD  "1": export metric xyzw (w = confidence), check single geometry
 //   ONNX_TEST_POSE_BENCH_SEQUENCE  "1": the images are the frames of one video,
 //                                  each image's output recorded
+//   ONNX_TEST_POSE_BENCH_TIMING    "1" caches a short sequence for FPS runs;
+//                                  writes activity instead of keypoint dumps.
+//   ONNX_TEST_POSE_BENCH_SWEEP     JSON array of preset control arrays, one per
+//                                  timing pass (same models, reset tracking).
 // Each image is an independent frame: the node forgets it before the next
 // (unless ONNX_TEST_POSE_BENCH_SEQUENCE=1).
 #include <tests/TestPaths.hpp>
@@ -41,11 +45,23 @@ namespace OnnxModels
 {
 struct PoseDetectorReplay
 {
-  static void publish(PoseDetector& node, double time, std::vector<DetectedPose> poses)
+  static void reset(PoseDetector& node) { node.resetTracking(); }
+  static bool localSearch(const PoseDetector& node)
+  {
+    return node.m_last_search >= 0. && node.m_last_search == node.m_arrival_seconds;
+  }
+  static void work(const PoseDetector& node, QJsonArray& activity)
+  {
+    activity.append(node.m_region_calls);
+    activity.append(node.m_crop_count);
+    activity.append(node.m_batch_slots);
+  }
+  static void publish(PoseDetector& node, double time, std::vector<DetectedPose> poses,
+                      PoseWorkflow workflow = PoseWorkflow::YOLOPose)
   {
     node.m_arrival_seconds = time;
     node.m_instances = std::move(poses);
-    node.emitInstances(PoseWorkflow::YOLOPose, true);
+    node.emitInstances(workflow, true);
   }
   static void arrive(PoseDetector& node, double time) { node.onFreshFrame(time); }
 };
@@ -65,17 +81,24 @@ struct File
   std::string name, bytes;
 };
 
+struct PresetFiles
+{
+  File lm, det, reid, classes, body;
+};
+
 // Sets the controls a preset names, by port index (PoseDetector.hpp order).
 void applyPreset(
     OnnxModels::PoseDetector& node, const QJsonArray& preset, const QString& root,
-    File& lm, File& det)
+    PresetFiles& files)
 {
+  auto& [lm, det, reid, classes, body] = files;
   auto& in = node.inputs;
   for(const auto& e : preset)
   {
     const auto entry = e.toArray();
     const int idx = entry[0].toInt();
     const auto obj = entry[1].toObject();
+    REQUIRE_FALSE(obj.empty());
     const auto v = obj.begin().value();
     const bool b = v.isBool() ? v.toBool() : v.toDouble() != 0.;
     const int i = v.toInt();
@@ -87,6 +110,8 @@ void applyPreset(
 #if AVND_ENUM_REFLECTION_SUPPORTED
       else if(auto e = avnd::enum_cast<E>(v.toString().toStdString()))
         port.value = *e;
+      else
+        FAIL("Invalid enum at port " << idx << ": " << v.toString().toStdString());
 #endif
     };
     switch(idx)
@@ -97,6 +122,7 @@ void applyPreset(
       case 2:
         in.workflow.value = static_cast<decltype(in.workflow.value)>(i);
         break;
+      case 3: readEnum(in.output_mode); break;
       case 4:
         in.min_confidence.value = f;
         break;
@@ -121,6 +147,10 @@ void applyPreset(
       case 13:
         in.detector_cadence.value = i;
         break;
+      case 14: reid.name = libraryPath(v.toString(), root); break;
+      case 15: in.reid.value = b; break;
+      case 16: in.reid_weight.value = f; break;
+      case 17: readEnum(in.reid_preprocess); break;
       case 18:
         in.draw_boxes.value = b;
         break;
@@ -151,12 +181,19 @@ void applyPreset(
       case 10:
         in.smoothing_amount.value = f;
         break;
+      case 26: classes.name = libraryPath(v.toString(), root); break;
       case 27:
         in.track_memory.value = i;
         break;
+      case 28: in.reid_memory.value = i; break;
+      case 29: in.reid_margin.value = f; break;
       case 30:
         in.hold_frames.value = i;
         break;
+      case 31: body.name = libraryPath(v.toString(), root); break;
+      case 32: in.mesh_keypoints.value = b; break;
+      case 33: readEnum(in.mesh_space); break;
+      case 34: in.draw_mesh.value = b; break;
       case 35:
         // A generic lambda, so the bench still builds against older nodes.
         [i](auto& ports) {
@@ -164,8 +201,9 @@ void applyPreset(
             ports.detector_tiles.value = i;
         }(in);
         break;
+      case 37: in.line_width.value = f; break;
       case 38:
-        in.temporal_method.value = static_cast<Onnx::Temporal::Method>(i);
+        readEnum(in.temporal_method);
         break;
       case 39:
         in.lookahead.value = f;
@@ -204,6 +242,9 @@ void applyPreset(
       case 61: in.local_redetection.value = b; break;
       case 62: in.lock_span.value = f; break;
       case 63: in.search_delay.value = i; break;
+      case 64: in.adaptive_refresh.value = b; break;
+      case 65: in.focus_inference.value = b; break;
+      case 66: in.yolox_legacy.value = b; break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })
@@ -252,6 +293,7 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   QFile f{QString::fromStdString(preset_path)};
   REQUIRE(f.open(QIODevice::ReadOnly));
   auto preset = QJsonDocument::fromJson(f.readAll()).object()["Preset"].toArray();
+  REQUIRE_FALSE(preset.empty());
   for(const auto& kv : QString::fromStdString(TestPaths::env("ONNX_TEST_POSE_BENCH_SET"))
                            .split(';', Qt::SkipEmptyParts))
   {
@@ -260,9 +302,9 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
     preset.append(QJsonArray{p[0].toInt(), QJsonObject{{"Float", v}}});
   }
 
+  PresetFiles files;
   OnnxModels::PoseDetector node;
-  File lm, det;
-  applyPreset(node, preset, root, lm, det);
+  applyPreset(node, preset, root, files);
   const bool world = TestPaths::env("ONNX_TEST_POSE_BENCH_WORLD") == "1";
   if(world)
     node.inputs.data_format.value = OnnxModels::KeypointOutputFormat::WorldXYZConfidence;
@@ -271,19 +313,18 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   if(auto sk = TestPaths::env("ONNX_TEST_POSE_BENCH_SKELETON"); !sk.empty())
     node.inputs.skeleton_type.value
         = static_cast<decltype(node.inputs.skeleton_type.value)>(std::stoi(sk));
-  if(!lm.name.empty()) // box presets have no landmark model
-  {
-    lm.bytes = TestPaths::slurp(lm.name);
-    REQUIRE(!lm.bytes.empty());
-    node.inputs.model.file.bytes = lm.bytes;
-    node.inputs.model.file.filename = lm.name;
-  }
-  if(!det.name.empty())
-  {
-    det.bytes = TestPaths::slurp(det.name);
-    node.inputs.det_model.file.bytes = det.bytes;
-    node.inputs.det_model.file.filename = det.name;
-  }
+  auto bindFile = [](File& src, auto& port) {
+    if(src.name.empty()) return;
+    src.bytes = TestPaths::slurp(src.name);
+    REQUIRE(!src.bytes.empty());
+    port.file.bytes = src.bytes;
+    port.file.filename = src.name;
+  };
+  bindFile(files.lm, node.inputs.model);
+  bindFile(files.det, node.inputs.det_model);
+  bindFile(files.reid, node.inputs.reid_model);
+  bindFile(files.classes, node.inputs.class_file);
+  bindFile(files.body, node.inputs.body_model);
   // Stills: no temporal filtering, nothing held over to the next image
   // (unless ONNX_TEST_POSE_BENCH_AS_IS=1: the preset's own settings).
   if(TestPaths::env("ONNX_TEST_POSE_BENCH_AS_IS") != "1")
@@ -302,6 +343,8 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
 
   const int repeat = std::max(1, std::atoi(TestPaths::env("ONNX_TEST_POSE_BENCH_REPEAT").c_str()));
   const bool sequence = TestPaths::env("ONNX_TEST_POSE_BENCH_SEQUENCE") == "1";
+  const bool timing = TestPaths::env("ONNX_TEST_POSE_BENCH_TIMING") == "1";
+  QJsonArray activity;
   QJsonArray results;
   std::ifstream in{list};
   std::string line;
@@ -310,17 +353,75 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   QJsonArray frame_ms, temporal, prediction;
   const auto pts_file = TestPaths::env("ONNX_TEST_POSE_BENCH_PTS");
   std::ifstream pts{pts_file};
-  while(std::getline(in, line))
+  struct Frame
   {
-    std::istringstream ls{line};
-    long long id;
-    std::string path;
-    if(!(ls >> id >> path))
-      continue;
-    const QImage img
-        = QImage(QString::fromStdString(path)).convertToFormat(QImage::Format_RGBA8888);
-    if(img.isNull())
-      continue;
+    long long id{};
+    QImage image;
+  };
+  auto readFrame = [&](Frame& frame) {
+    while(std::getline(in, line))
+    {
+      std::istringstream ls{line};
+      std::string path;
+      if(ls >> frame.id >> path)
+      {
+        frame.image = QImage(QString::fromStdString(path)).convertToFormat(QImage::Format_RGBA8888);
+        if(!frame.image.isNull()) return true;
+      }
+      REQUIRE_FALSE(timing);
+    }
+    return false;
+  };
+  QJsonArray sweep;
+  std::vector<Frame> cache;
+  if(timing) // Short FPS runs: keep image decoding and JSON serialization off the hot path.
+  {
+    REQUIRE(repeat == 1);
+    REQUIRE(sequence);
+    size_t bytes = 0;
+    for(Frame frame; readFrame(frame); )
+    {
+      bytes += frame.image.sizeInBytes();
+      REQUIRE(bytes <= 2ULL * 1024 * 1024 * 1024); // short timing clips only
+      cache.push_back(std::move(frame));
+    }
+    REQUIRE_FALSE(cache.empty());
+    const auto path = TestPaths::env("ONNX_TEST_POSE_BENCH_SWEEP");
+    if(!path.empty())
+    {
+      QFile file{QString::fromStdString(path)};
+      REQUIRE(file.open(QIODevice::ReadOnly));
+      sweep = QJsonDocument::fromJson(file.readAll()).array();
+      REQUIRE_FALSE(sweep.empty());
+      REQUIRE_FALSE(pts_file.empty());
+    }
+  }
+  Frame next;
+  const size_t passes = sweep.empty() ? 1 : sweep.size();
+  while(timing ? size_t(frames) < cache.size() * passes : readFrame(next))
+  {
+    if(!sweep.empty() && frames % cache.size() == 0)
+    {
+      auto controls = preset;
+      for(auto entry : sweep.at(frames / cache.size()).toArray())
+      {
+        const int port = entry.toArray().at(0).toInt();
+        // Do not invalidate file views or reload models between comparisons.
+        REQUIRE((port > 1 && port != 7 && port != 14 && port != 26 && port != 31));
+        controls.append(entry);
+      }
+      // Older .scp files end before these controls. Do not inherit an
+      // override from a previous pass when replaying the original preset.
+      node.inputs.adaptive_refresh.value = false;
+      node.inputs.focus_inference.value = false;
+      node.inputs.yolox_legacy.value = false;
+      PresetFiles ignored;
+      applyPreset(node, controls, root, ignored);
+      OnnxModels::PoseDetectorReplay::reset(node);
+      pts.clear();
+      pts.seekg(0);
+    }
+    const auto& [id, img] = timing ? cache[frames % cache.size()] : next;
     if(!sequence)
       for(int k = 0; k < 2; k++)
         feed(node, blank);
@@ -347,6 +448,18 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
         ms += t;
     }
     frames++;
+    if(timing)
+    {
+      const auto& out = node.outputs;
+      QJsonArray row{out.detection.value ? out.detection.value->mean_confidence : 0.f,
+                     int(out.poses.value.size()), int(out.geometry.value.size()),
+                     int(out.prediction_geometry.value.size()),
+                     int(out.temporal_geometry.value.size()), out.temporal_age.value,
+                     OnnxModels::PoseDetectorReplay::localSearch(node)};
+      OnnxModels::PoseDetectorReplay::work(node, row);
+      activity.append(row);
+      continue;
+    }
     if(node.inputs.joint_loss.value != Onnx::Prediction::Mode::Off)
     {
       QJsonArray data, status, delayed;
@@ -416,6 +529,9 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
     }
   }
   QJsonObject doc;
+  // Per frame: primary confidence, track count, live/predicted/delayed
+  // geometry buffer lengths, temporal age in ms, local search attempted.
+  if(timing) doc["activity"] = activity;
   doc["results"] = results;
   if(!prediction.empty()) doc["prediction"] = prediction;
   if (!temporal.empty())
