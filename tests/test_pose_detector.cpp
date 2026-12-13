@@ -2756,3 +2756,74 @@ TEST_CASE("Detector deferral and crop retries are bounded", "[pose][gate]")
   CHECK(plausibleCrop(spectator, {}, .03f));
   CHECK(plausibleCrop(spectator, target, -.01f));
 }
+
+TEST_CASE("RTMO suppresses replicated skeletons, not overlapping dancers", "[pose][crowd]")
+{
+  using namespace OnnxModels;
+  const float a[]{10.f, 10.f, 110.f, 210.f};
+  const float b[]{-20.f, 15.f, 130.f, 205.f};
+  std::array<float, 51> joints{}, other{};
+  for(int i = 0; i < 17; ++i)
+  {
+    joints[3 * i] = 50.f + i % 2 * 15.f;
+    joints[3 * i + 1] = 30.f + 10.f * i;
+    joints[3 * i + 2] = .8f;
+  }
+  other = joints;
+  auto duplicate = [&] { return rtmoDuplicate(a, joints.data(), b, other.data()); };
+  for(int i = 0; i < 17; ++i)
+    other[3 * i] += 3.f;
+  CHECK(duplicate());
+  // Same boxes and face location, different torso and limbs.
+  for(int i = 5; i < 17; ++i)
+    other[3 * i] += 25.f;
+  CHECK_FALSE(duplicate());
+  for(int i = 5; i < 17; ++i)
+    other[3 * i + 2] = .05f;
+  CHECK_FALSE(duplicate());
+}
+
+TEST_CASE("Crowd motion follows identity and excludes holds and gaps", "[pose][crowd]")
+{
+  using namespace OnnxModels;
+  CrowdSummary stats;
+  std::array<DetectedPose, 3> people{};
+  for(int i = 0; i < 3; ++i)
+  {
+    people[i].box = {.125f + i * .5f, .125f, .25f, .25f};
+    people[i].mean_confidence = .9f;
+    people[i].track_id = i + 1;
+  }
+  std::vector<float> values;
+  stats.update(people, 1., values);
+  REQUIRE(values.size() == 18);
+  CHECK(values[0] == 2.f); // third center offscreen
+  CHECK(values[1] == .5f);
+  CHECK(values[2] == .25f);
+  CHECK(values[3] == .25f);
+  CHECK(values[4] == 0.f);
+  CHECK(values[5] == 0.f);
+  CHECK(values[9] == 1.f);
+  CHECK(values[11] == 1.f);
+  std::swap(people[0], people[1]);
+  people[0].box.x -= .125f;
+  people[1].box.x += .125f;
+  AllocCounter::begin(1);
+  stats.update(people, 1.125, values);
+  const auto allocations = AllocCounter::end();
+  CHECK(allocations == 0);
+  CHECK(values[5] == 2.f);
+  CHECK(values[6] == 0.f); // opposite motion cancels velocity, not speed
+  CHECK(values[8] == 1.f);
+  people[0].mean_confidence = 0.f;
+  people[1].track_id = 99;
+  stats.update(people, 1.25, values);
+  CHECK(values[0] == 1.f);
+  CHECK(values[5] == 0.f);
+  stats.update(people, 3., values);
+  CHECK(values[5] == 0.f);
+  stats.update({}, 3.1, values);
+  CHECK(std::all_of(values.begin(), values.end(), [](float v) { return v == 0.f; }));
+  stats.update(people, 3.2, values);
+  CHECK(values[5] == 0.f);
+}

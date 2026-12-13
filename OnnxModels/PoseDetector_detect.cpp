@@ -299,8 +299,12 @@ PoseDetector::detectRegion(
 
     // -2 (domain default) -> person(0); else the requested class (-1 = all).
     const int keep = (keep_class == -2) ? 0 : keep_class;
+    // Only the expanded box-only budget opts in to weaker small-person
+    // candidates. Do not change crop selection for landmark workflows.
+    const bool dense = inputs.workflow.value == PoseWorkflow::BoxDetection
+                       && inputs.max_instances.value > 16;
     auto dets = Onnx::Detection::decodeEnd2End(
-        std::span<Ort::Value>(outs, n_out), model, keep, useThr(0.3f));
+        std::span<Ort::Value>(outs, n_out), model, keep, useThr(dense ? 0.2f : 0.3f));
     removeLetterbox(dets, lb);
     return dets;
   }
@@ -694,7 +698,7 @@ void PoseDetector::runBoxDetection(
   }
 
   const int max_inst
-      = std::clamp(static_cast<int>(inputs.max_instances.value), 1, 16);
+      = instanceBudget(PoseWorkflow::BoxDetection, inputs.max_instances.value);
   if(static_cast<int>(m_dets.size()) > max_inst)
   {
     std::partial_sort(

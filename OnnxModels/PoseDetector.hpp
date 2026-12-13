@@ -20,6 +20,7 @@
 #include <halp/texture.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -256,6 +257,28 @@ struct LandmarkWindow
   float quality{};
 };
 
+// Box tracking has no landmark batch, ROI array or mesh slots to budget.
+inline constexpr int maxTrackedBoxes = 128;
+inline constexpr int instanceBudget(PoseWorkflow workflow, int requested)
+{
+  return std::clamp(requested, 1, workflow == PoseWorkflow::BoxDetection ? maxTrackedBoxes : 16);
+}
+
+// One previous sample per published identity. Only adjacent observations may
+// contribute motion; never infer speed from a birth, a hold or a reappearance.
+struct CrowdSummary
+{
+  struct Sample
+  {
+    int id;
+    float x, y;
+  };
+  std::array<Sample, maxTrackedBoxes> previous;
+  int size{};
+  double time{};
+  void update(std::span<const DetectedPose> poses, double now, std::vector<float>& out);
+};
+
 struct PoseDetector : OnnxObject
 {
 public:
@@ -361,11 +384,11 @@ public:
       bool value = false;
     } track_ids;
 
-    struct : halp::spinbox_i32<"Max Instances", halp::range{1, 16, 5}>
+    struct : halp::spinbox_i32<"Max Instances", halp::range{1, maxTrackedBoxes, 5}>
     {
       halp_meta(
           description,
-          "Max simultaneous tracked instances (top-K by score). Track IDs only.");
+          "Max simultaneous outputs by score. Up to 128 for Box Detection; pose and mesh workflows cap at 16.");
     } max_instances;
 
     struct : halp::spinbox_i32<"Detector Cadence", halp::range{1, 30, 4}>
@@ -783,6 +806,8 @@ public:
     halp::val_port<"Prediction Geometry", std::vector<float>> prediction_geometry;
     halp::val_port<"Prediction Status", std::vector<float>> prediction_status;
     halp::val_port<"Temporal Status", std::vector<float>> temporal_status;
+    // Appended: do not shift the ports saved in older documents.
+    halp::val_port<"Crowd", std::vector<float>> crowd;
   } outputs;
 
   // Inspector layout: group the controls into meaningful tabs.
@@ -1041,7 +1066,7 @@ private:
   // Single-stage YOLO-pose on the full frame.
   void runYOLOPose(const Onnx::ImageView& src, const Onnx::Affine& M);
 
-  // Single-stage RTMO on the full frame (dets + keypoints, NMS-free).
+  // Single-stage RTMO on the full frame (dets + keypoints).
   void runSpikePose(SpikePoseStream&, const Onnx::ImageView& src, bool detect);
   void runRTMO(const Onnx::ImageView& src);
 
@@ -1232,6 +1257,7 @@ private:
   Onnx::ModelRole m_detector_role;
   Onnx::PoseSmoother m_smoother;
   // Prior published native sample for the historical face/hand confidence blend.
+  CrowdSummary m_crowd;
   double m_arrival_seconds{};
   Onnx::ExtraJointSmoothing<PoseKeypoint> m_display_smoothing;
   std::vector<PoseKeypoint> m_prev_detail_kps;

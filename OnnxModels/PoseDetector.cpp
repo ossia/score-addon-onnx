@@ -261,6 +261,7 @@ void PoseDetector::resetTracking()
   resetSmoothers(); // 2D + 3D filters and the confidence-hold history
   m_box_smoother.reset();
   m_tracker.reset();
+  m_crowd.size = 0;
   m_joint_gate.reset();
   m_follow_seen = m_last_search = -1.;
   m_last_crop = m_last_global = m_last_multi = -1.;
@@ -575,7 +576,14 @@ try
   outputs.temporal_time.value = -1.;
   m_arrival_seconds = time;
   m_region_calls = m_crop_count = m_batch_slots = 0;
+  outputs.crowd.value.clear();
   processFrame(time);
+  if(outputs.crowd.value.empty())
+  {
+    m_crowd.size = 0;
+    if(inputs.track_ids.value)
+      outputs.crowd.value.assign(18, 0.f);
+  }
   if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
   {
     const auto cfg = predictionSettings();
@@ -597,6 +605,8 @@ catch (const std::exception& e)
   outputs.temporal_status.value.clear();
   outputs.prediction_geometry.value.clear();
   outputs.prediction_status.value.clear();
+  outputs.crowd.value.clear();
+  m_crowd.size = 0;
   failures.failed(name(), inputs.model.file.filename, e.what());
 }
 catch (...)
@@ -607,6 +617,8 @@ catch (...)
   outputs.temporal_status.value.clear();
   outputs.prediction_geometry.value.clear();
   outputs.prediction_status.value.clear();
+  outputs.crowd.value.clear();
+  m_crowd.size = 0;
   failures.failed(name(), inputs.model.file.filename, "unknown error");
 }
 

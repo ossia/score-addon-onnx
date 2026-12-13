@@ -48,6 +48,42 @@ inline bool finitef(float v) noexcept
   return !ossia::safe_isnan(v) && !ossia::safe_isinf(v);
 }
 
+inline bool validRtmoBox(const float* d) noexcept
+{
+  return finitef(d[0]) && finitef(d[1]) && finitef(d[2]) && finitef(d[3])
+         && d[2] > d[0] && d[3] > d[1];
+}
+
+// Compare homologous joints in *model pixels*, not aspect-distorted output
+// coordinates. A shared box alone is not evidence of a shared skeleton.
+inline bool rtmoDuplicate(
+    const float* a, const float* ka, const float* b, const float* kb) noexcept
+{
+  if(!validRtmoBox(a) || !validRtmoBox(b))
+    return false;
+  const float w = std::min(a[2], b[2]) - std::max(a[0], b[0]);
+  const float h = std::min(a[3], b[3]) - std::max(a[1], b[1]);
+  const float area = std::min((a[2]-a[0]) * (a[3]-a[1]), (b[2]-b[0]) * (b[3]-b[1]));
+  if(!(w > 0.f && h > 0.f && area > 0.f && w*h > .4f * area))
+    return false;
+  // At least 60% of shared confident COCO joints within 10% of the
+  // smaller box's geometric mean side. Face points alone never win.
+  int common = 0, close = 0, body = 0;
+  for(int i = 0; i < 17; ++i, ka += 3, kb += 3)
+  {
+    if(!(ka[2] > .3f && kb[2] > .3f) || !finitef(ka[2]) || !finitef(kb[2]))
+      continue;
+    ++common;
+    const float dx = ka[0] - kb[0], dy = ka[1] - kb[1];
+    if(dx*dx + dy*dy < .01f * area)
+    {
+      ++close;
+      body += i >= 5;
+    }
+  }
+  return body >= 3 && close >= 5 && 5 * close >= 3 * common;
+}
+
 // MediaPipe WorldLandmarkProjectionCalculator: the world head is hip-centred
 // and metric, but its x/y axes follow the landmark crop. Rotate them into
 // camera-image axes without applying the crop translation or pixel scale.

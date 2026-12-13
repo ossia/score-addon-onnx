@@ -141,8 +141,11 @@ bool PoseDetector::reEmitCoasted(PoseWorkflow draw)
   if(coast_limit <= 0)
     return false;
   m_instances.clear();
+  const int limit = instanceBudget(draw, inputs.max_instances.value);
   for(const auto& tk : m_tracker.tracks())
   {
+    if(int(m_instances.size()) == limit)
+      break;
     if(!tk.confirmed || tk.time_since_update <= 0
        || tk.time_since_update > coast_limit)
       continue;
@@ -968,6 +971,59 @@ void PoseDetector::dedupeInstances(float iou)
   m_instances.resize(kept);
 }
 
+void CrowdSummary::update(
+    std::span<const DetectedPose> poses, double now, std::vector<float>& out)
+{
+  // [count, center XY, standard deviation XY, matched count, mean velocity XY,
+  //  mean speed, 3x3 zone counts in row-major order]. Image units, seconds.
+  out.assign(18, 0.f);
+  std::array<Sample, maxTrackedBoxes> current;
+  int n = 0, matched = 0;
+  const double dt = now - time;
+  for(const auto& pose : poses)
+  {
+    const auto& b = pose.box;
+    if(n == maxTrackedBoxes)
+      break;
+    if(pose.track_id < 0 || !(pose.mean_confidence > 0.f && b.w > 0.f && b.h > 0.f))
+      continue;
+    const float x = b.x + .5f * b.w, y = b.y + .5f * b.h;
+    if(!finitef(x) || !finitef(y) || x < 0.f || x > 1.f || y < 0.f || y > 1.f)
+      continue;
+    current[n++] = {pose.track_id, x, y};
+    const float dx = x - out[1], dy = y - out[2];
+    out[1] += dx / n;
+    out[2] += dy / n;
+    out[3] += dx * (x - out[1]);
+    out[4] += dy * (y - out[2]);
+    ++out[9 + 3 * std::min(2, int(y * 3)) + std::min(2, int(x * 3))];
+    if(dt < .001 || dt > .25)
+      continue;
+    for(int j = 0; j < size; ++j)
+    {
+      if(previous[j].id != pose.track_id)
+        continue;
+      const float vx = (x - previous[j].x) / dt;
+      const float vy = (y - previous[j].y) / dt;
+      out[6] += vx;
+      out[7] += vy;
+      out[8] += std::sqrt(vx * vx + vy * vy);
+      ++matched;
+      break;
+    }
+  }
+  out[0] = n;
+  out[3] = std::sqrt(std::max(0.f, out[3] / std::max(1, n)));
+  out[4] = std::sqrt(std::max(0.f, out[4] / std::max(1, n)));
+  out[5] = matched;
+  if(matched)
+    for(int i = 6; i <= 8; ++i)
+      out[i] /= matched;
+  std::copy_n(current.begin(), n, previous.begin());
+  size = n;
+  time = now;
+}
+
 // Track m_instances, assign ids + per-id smoothed keypoints + colors, draw all,
 // and publish every output port (poses/detection/geometry/poses_geometry/count).
 void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
@@ -975,7 +1031,7 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
   m_lost_frames = 0;
 
   // Every instance carries its bbox in metadata (detector box for box-only
-  // detections, else the confident-keypoint bbox).
+  // detections or native single-stage boxes, else the confident-keypoint bbox).
   for(auto& pose : m_instances)
     fillBoxFromKeypoints(pose);
 
@@ -1193,6 +1249,9 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     std::erase_if(m_instances, [](const DetectedPose& p) { return p.track_id < 0; });
   }
 
+  if(do_track)
+    m_crowd.update(m_instances, m_arrival_seconds, outputs.crowd.value);
+
   // Body meshes, from the smoothed per-id parameters (a coasted instance's
   // held ones alike), BEFORE the remap: Mesh Keypoints rewrites the native
   // MHR70 world / keypoints, which the remap then carries like the model's.
@@ -1320,9 +1379,7 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
   // or box). Zero-padded to a constant per-frame stride so slot i always starts
   // at i * stride (GPU-friendly). No id/class header: the metadata lives on the
   // Poses outlet, and Count gives the number of live slots.
-  const int max_inst = std::clamp(
-      static_cast<int>(inputs.max_instances.value),
-      1, 16);
+  const int max_inst = instanceBudget(draw, inputs.max_instances.value);
   auto& pg = outputs.poses_geometry.value;
   bool filled = false; // else cleared below (not up front: see the fill)
   if(!m_instances.empty())

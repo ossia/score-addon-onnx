@@ -659,3 +659,38 @@ TEST_CASE("Lock protects primary outputs across loss, independent of grace", "[p
     CHECK(out.poses.value.size() == 2);
   }
 }
+
+TEST_CASE("Crowd box slots do not raise the landmark budget", "[pose][crowd]")
+{
+  using namespace OnnxModels;
+  PoseDetector node;
+  QImage image(640, 480, QImage::Format_RGBA8888);
+  image.fill(Qt::black);
+  auto& in = node.inputs;
+  in.image.texture.bytes = image.bits();
+  in.image.texture.width = image.width();
+  in.image.texture.height = image.height();
+  in.track_ids.value = true;
+  in.max_instances.value = maxTrackedBoxes;
+  in.data_format.value = KeypointOutputFormat::Flattened;
+  CHECK(instanceBudget(PoseWorkflow::YOLOPose, maxTrackedBoxes) == 16);
+  CHECK(instanceBudget(PoseWorkflow::BoxDetection, 1000) == maxTrackedBoxes);
+  std::vector<DetectedPose> boxes(maxTrackedBoxes);
+  for(int i = 0; i < maxTrackedBoxes; ++i)
+  {
+    boxes[i].box = {(i % 16) / 16.f, (i / 16) / 8.f, .04f, .09f};
+    boxes[i].mean_confidence = .9f;
+  }
+  for(int i = 0; i < 5; ++i)
+    PoseDetectorReplay::publish(node, i * .04, boxes, PoseWorkflow::BoxDetection);
+  auto& out = node.outputs;
+  REQUIRE(out.count.value == maxTrackedBoxes);
+  REQUIRE(out.poses_geometry.value.size() == maxTrackedBoxes * 6);
+  REQUIRE(out.crowd.value.size() == 18);
+  CHECK(out.crowd.value[0] == maxTrackedBoxes);
+  CHECK(out.crowd.value[5] == maxTrackedBoxes);
+  boxes.resize(5);
+  PoseDetectorReplay::publish(node, .20, boxes, PoseWorkflow::BoxDetection);
+  CHECK(out.count.value == 5);
+  CHECK(out.poses_geometry.value.back() == 0.f);
+}

@@ -1321,41 +1321,70 @@ void PoseDetector::runRTMO(const Onnx::ImageView& src)
     return;
   }
 
-  // Multi-instance: RTMO is NMS-free and returns every person already.
+  // Postprocessed exports can still return multiple boxes for one skeleton.
   if(inputs.track_ids.value)
   {
     const float iw = src.w, ih = src.h;
     const float thr = std::max(0.3f, static_cast<float>(inputs.min_confidence));
-    const int max_inst = std::clamp(
-        static_cast<int>(
-            inputs.max_instances.value),
-        1, 16);
-    auto& sel = m_box_sel; // reused member: no per-frame allocation
+    const int max_inst = instanceBudget(PoseWorkflow::YOLOPose, inputs.max_instances.value);
+    auto& sel = m_box_sel;
     sel.clear();
     sel.reserve(N);
     for(int i = 0; i < N; ++i)
-      if(dets[i * 5 + 4] > thr)
-        sel.push_back({dets[i * 5 + 4], i});
-    if(static_cast<int>(sel.size()) > max_inst)
-      std::partial_sort(
-          sel.begin(), sel.begin() + max_inst, sel.end(),
-          [](const auto& a, const auto& b) { return a.first > b.first; });
-    const int ns = std::min(static_cast<int>(sel.size()), max_inst);
-    m_instances.clear();
+    {
+      const float* d = dets + size_t(i) * 5;
+      if(finitef(d[4]) && d[4] > thr)
+        sel.emplace_back(d[4], i);
+    }
+    std::sort(sel.begin(), sel.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    // Compact the indices in place, before applying the published slot cap.
+    int ns = 0;
+    for(size_t i = 0; i < sel.size(); ++i)
+    {
+      const auto [score, idx] = sel[i];
+      const float* d = dets + size_t(idx) * 5;
+      const float* joints = kpt + size_t(idx) * K * 3;
+      bool duplicate = false;
+      for(int j = 0; j < ns; ++j)
+      {
+        const auto prev = size_t(sel[j].second);
+        if(K == 17 && rtmoDuplicate(d, joints, dets + prev * 5, kpt + prev * K * 3))
+        {
+          duplicate = true;
+          break;
+        }
+      }
+      if(!duplicate)
+      {
+        sel[ns++] = {score, idx};
+        if(ns == max_inst)
+          break;
+      }
+    }
+    m_instances.resize(ns);
     for(int si = 0; si < ns; ++si)
     {
       const int idx = sel[si].second;
-      DetectedPose dp;
-      dp.keypoints.reserve(K);
+      const float* d = dets + size_t(idx) * 5;
+      // Reuse the nested joint buffer without retaining a previous track's
+      // ID, remapped layout or optional world/mesh data.
+      auto& dp = m_instances[si];
+      auto keypoints = std::move(dp.keypoints);
+      dp = {};
+      dp.keypoints = std::move(keypoints);
+      if(validRtmoBox(d))
+        dp.box = {(d[0] - lb.pad_x) / (lb.scale * iw), (d[1] - lb.pad_y) / (lb.scale * ih),
+                  (d[2] - d[0]) / (lb.scale * iw), (d[3] - d[1]) / (lb.scale * ih)};
+      dp.keypoints.resize(K);
       for(int k = 0; k < K; ++k)
       {
         const float* p = kpt + (static_cast<size_t>(idx) * K + k) * 3;
-        dp.keypoints.push_back(
-            {((p[0] - lb.pad_x) / lb.scale) / iw,
-             ((p[1] - lb.pad_y) / lb.scale) / ih, 0.0f, p[2]});
+        dp.keypoints[k] = {((p[0] - lb.pad_x) / lb.scale) / iw,
+                           ((p[1] - lb.pad_y) / lb.scale) / ih, 0.0f, p[2]};
       }
       dp.mean_confidence = sel[si].first;
-      m_instances.push_back(std::move(dp));
     }
     if(m_instances.empty())
     {
