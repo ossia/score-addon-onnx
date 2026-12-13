@@ -19,6 +19,8 @@ installation between this addon and sherpa-plugins.
 
 ## Live camera pose
 
+Start with the [Pose Detector preset guide](docs/PoseDetector-presets.md) for camera setup, performer and crowd tracking, face and hand control, 3D and outlet routing.
+
 See [live pose diagnosis, presets and replay](tests/pose-motion/README.md) for
 ViTPose / CIGPose on the webcam take and the single-performer SpikePose MAM-v2
 export and parity checks. No third-party checkpoints are bundled.
