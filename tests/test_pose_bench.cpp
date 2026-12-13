@@ -201,6 +201,9 @@ void applyPreset(
       case 58: in.velocity_history.value = f; break;
       case 59: in.prediction_recovery.value = f; break;
       case 60: in.preview_prediction.value = b; break;
+      case 61: in.local_redetection.value = b; break;
+      case 62: in.lock_span.value = f; break;
+      case 63: in.search_delay.value = i; break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })
@@ -487,5 +490,56 @@ TEST_CASE("Follow grace does not lend the primary ports to a spectator", "[pose]
     PoseDetectorReplay::publish(node, .37, {b});
     REQUIRE(out.detection.value);
     CHECK(out.detection.value->track_id != subject.track_id);
+  }
+}
+
+TEST_CASE("Lock protects primary outputs across loss, independent of grace", "[pose][gate]")
+{
+  using namespace OnnxModels;
+  for(int grace : {0, 125})
+  {
+    PoseDetector node;
+    QImage image(96, 64, QImage::Format_RGBA8888);
+    image.fill(Qt::black);
+    auto& in = node.inputs;
+    in.image.texture.bytes = image.bits();
+    in.image.texture.width = image.width();
+    in.image.texture.height = image.height();
+    in.track_ids.value = true;
+    in.primary_selection.value = PrimarySelection::Lock;
+    in.follow_grace.value = grace;
+    in.target_loss.value = TargetLoss::Predict;
+    in.smoothing.value = false;
+    in.track_memory.value = 5;
+    DetectedPose dancer{}, spectator{};
+    dancer.box = {.25f, .2f, .5f, .6f};
+    // Inside the dancer's previous box: passes an IoU-only motion gate.
+    spectator.box = {.42f, .4f, .2f, .24f};
+    dancer.mean_confidence = spectator.mean_confidence = .9f;
+    auto& out = node.outputs;
+    for(int i = 0; i < 6; ++i)
+      PoseDetectorReplay::publish(node, i * .033, {dancer});
+    REQUIRE(out.detection.value);
+    const int id = out.detection.value->track_id;
+    PoseDetectorReplay::publish(node, .20, {spectator});
+    REQUIRE(bool(out.detection.value) == (grace > 0));
+    if(grace > 0)
+    {
+      CHECK(out.detection.value->track_id == id);
+      CHECK(out.detection.value->mean_confidence == 0.f);
+    }
+    for(int i = 0; i < 12; ++i)
+      PoseDetectorReplay::publish(node, .30 + .033 * i, {spectator});
+    REQUIRE(out.poses.value.size() == 1);
+    CHECK(out.poses.value.front().track_id != id);
+    CHECK_FALSE(out.detection.value);
+    CHECK(out.geometry.value.empty());
+    // After track expiry, only a plausible subject may reacquire the output.
+    for(int i = 0; i < 6; ++i)
+      PoseDetectorReplay::publish(node, .70 + .033 * i, {spectator, dancer});
+    REQUIRE(out.detection.value);
+    CHECK(out.detection.value->box.w == dancer.box.w);
+    CHECK(out.detection.value->track_id != id);
+    CHECK(out.poses.value.size() == 2);
   }
 }

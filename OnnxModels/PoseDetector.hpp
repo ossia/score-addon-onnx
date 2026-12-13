@@ -145,7 +145,7 @@ enum class PoseRenderMode
 
 // The single-pose outlets can follow a subject without modifying association.
 enum class TargetLoss { Blank, Hold, Predict };
-enum class PrimarySelection { Confidence, Largest, Follow, TrackID };
+enum class PrimarySelection { Confidence, Largest, Follow, TrackID, Lock };
 enum class CropOrientation { Auto, Detector, Inverted };
 
 // Keypoint data output format
@@ -618,7 +618,7 @@ public:
     {
       halp_meta(description, "Track IDs: select Detection and Geometry by confidence, "
           "largest box, follow the largest with size hysteresis, or require a specific ID. "
-          "Poses always includes every subject.");
+          "Lock acquires the largest subject and requires compatible position and size to reacquire. Switch modes to release. Poses includes all tracks.");
     } primary_selection;
     struct : halp::spinbox_i32<"Subject ID", halp::range{0, 1000000, 1}>
     {
@@ -658,11 +658,11 @@ public:
     } reid_override;
     struct : halp::enum_t<TargetLoss, "Target Loss">
     {
-      halp_meta(description, "Follow only: blank the primary outputs, hold, or extrapolate screen position while waiting. Held and predicted samples have zero confidence.");
+      halp_meta(description, "Follow or Lock: blank the primary outputs, hold, or extrapolate screen position while waiting. Held and predicted samples have zero confidence.");
     } target_loss;
     struct : halp::spinbox_i32<"Follow Grace (ms)", halp::range{0, 2000, 0}>
     {
-      halp_meta(description, "How long Follow waits for a missing ID before selecting another. Zero switches immediately.");
+      halp_meta(description, "How long Follow waits for a missing ID before selecting another. Lock uses this only for Hold/Predict, then blanks without releasing.");
     } follow_grace;
     struct : halp::toggle<"Validate SimCC">
     {
@@ -702,6 +702,19 @@ public:
       halp_meta(description, "Mark predicted and held native joints. Does not change Geometry or Detection.");
       bool value = false;
     } preview_prediction;
+    struct : halp::toggle<"Local Redetection">
+    {
+      halp_meta(description, "Lock with Track ROI: search a local image region when the target crop is lost. May run one additional detector pass.");
+      bool value = false;
+    } local_redetection;
+    struct : halp::hslider_f32<"Min Lock Span", halp::range{0., 1., 0.}>
+    {
+      halp_meta(description, "Lock only: minimum longer box side in frame heights. Smaller subjects remain in Poses. Zero disables the floor.");
+    } lock_span;
+    struct : halp::spinbox_i32<"Search Delay (ms)", halp::range{0, 2000, 550}>
+    {
+      halp_meta(description, "Local Redetection with Landmark Priority: wait this long after detector confirmation while landmarks still support the crop. Missing crops retry immediately.");
+    } search_delay;
 
   } inputs;
 
@@ -816,6 +829,9 @@ public:
         halp::item<&ins::validate_simcc> validate_simcc;
         halp::item<&ins::peak_scale> peak_scale;
         halp::item<&ins::landmark_priority> landmark_priority;
+        halp::item<&ins::local_redetection> local_redetection;
+        halp::item<&ins::search_delay> search_delay;
+        halp::item<&ins::lock_span> lock_span;
       } roi;
 
       halp::spacing sp2{.width = 12, .height = 1};
@@ -942,6 +958,11 @@ private:
       const Onnx::ModelRole& role, const Onnx::ImageView& src,
       Onnx::ModelDomain target, int keep_class,
       Onnx::OnnxRunContext* ctx_override, float score_thr);
+
+  std::vector<Onnx::Detection::Detection> detectTile(
+      const Onnx::ModelRole& role, const Onnx::ImageView& src,
+      Onnx::ModelDomain target, int keep_class, Onnx::OnnxRunContext* ctx_override,
+      float score_thr, int x, int y, int tw, int th);
 
   // Stage 2: run the landmark/pose model on the crop defined by M
   // (crop-pixels -> image-pixels), then map keypoints back through M.
@@ -1225,6 +1246,11 @@ private:
   std::array<LandmarkWindow, 16> m_windows{};
   int m_window_count{};
   int m_primary_id{-1};
+  bool m_was_locked{};
+  double m_last_search{-1.};
+  float m_lock_area{};
+  int lockedPrimary() const;
+  void searchTarget(const Onnx::ModelRole&, const Onnx::ImageView&);
   int m_challenger{-1};
   double m_challenge_since{-1.};
   Onnx::JointGate m_joint_gate;

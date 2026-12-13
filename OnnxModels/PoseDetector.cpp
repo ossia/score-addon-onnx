@@ -262,7 +262,8 @@ void PoseDetector::resetTracking()
   m_box_smoother.reset();
   m_tracker.reset();
   m_joint_gate.reset();
-  m_follow_seen = -1.;
+  m_follow_seen = m_last_search = -1.;
+  m_lock_area = 0.f;
   m_window_count = 0;
   m_primary_id = m_challenger = -1;
   m_challenge_since = -1.;
@@ -447,7 +448,7 @@ void PoseDetector::passthrough(const Onnx::ImageView& src)
     m_tracking = false;
     m_window_count = 0;
     m_joint_gate.reset();
-    if(!waitingForTarget()) m_primary_id = -1;
+    if(!m_was_locked && !waitingForTarget()) m_primary_id = -1;
     m_last_keypoints.clear();
     m_last_single_pose.reset();
     m_hold_frames = 0;
@@ -676,6 +677,15 @@ void PoseDetector::processFrame(double time)
     m_was_multi = inputs.track_ids.value;
     m_last_workflow = wf;
     resetTracking();
+  }
+
+  const bool locked = inputs.primary_selection.value == PrimarySelection::Lock;
+  if(locked != m_was_locked || (locked && time < m_follow_seen))
+  {
+    m_was_locked = locked;
+    m_primary_id = m_challenger = -1;
+    m_follow_seen = m_last_search = -1.;
+    m_lock_area = 0.f;
   }
 
   if (m_was_priority != inputs.landmark_priority.value

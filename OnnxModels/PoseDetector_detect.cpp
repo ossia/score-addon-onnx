@@ -111,6 +111,67 @@ Onnx::ROI::Rect PoseDetector::refineHandRect(
   return rectValid(r, src.w, src.h, /*small_subjects=*/true) ? r : rect;
 }
 
+// Retry only missing targets, not every global detection. The previous
+// published crop includes model padding; compare in crop space, not raw
+// detector box space. The tile is a strided view, not a second image.
+void PoseDetector::searchTarget(const Onnx::ModelRole& role, const Onnx::ImageView& src)
+{
+  const float age = float(m_arrival_seconds - m_follow_seen);
+  if(age < 0.f || (m_last_search >= 0. && m_arrival_seconds - m_last_search < .06))
+    return;
+  const auto& b = m_follow_pose.box;
+  const int w = src.w, h = src.h;
+  const float cx = (b.x + .5f * b.w + std::clamp(std::min(.1f, age) * m_follow_vx, -.12f, .12f)) * w;
+  const float cy = (b.y + .5f * b.h + std::clamp(std::min(.1f, age) * m_follow_vy, -.12f, .12f)) * h;
+  const float size = std::max(b.w * w, b.h * h);
+  if(!(size > 1.f && std::isfinite(cx) && std::isfinite(cy)))
+    return;
+  auto compatible = [&](const auto& d) {
+    const auto r = detectionRect(role, d, w, h);
+    const float scale = std::max(r.w, r.h) / size;
+    return scale > .75f && scale < 2.f && std::hypot(r.cx - cx, r.cy - cy) < .5f * size;
+  };
+  if(std::any_of(m_dets.begin(), m_dets.end(), compatible))
+    return;
+  const int side = int(std::min(float(std::min(w,h)), (2.f + std::min(age, 1.f)) * size));
+  if(side < 32 || (side == w && side == h))
+    return;
+  const int x = std::clamp(int(cx) - side / 2, 0, w - side);
+  const int y = std::clamp(int(cy) - side / 2, 0, h - side);
+  m_last_search = m_arrival_seconds;
+  auto local = detectTile(m_detector_role, src, role.domain, detectorClass(), nullptr, -1.f,
+                          x, y, side, side);
+  for(auto& d : local)
+    if(compatible(d))
+      m_dets.push_back(std::move(d));
+}
+
+std::vector<Onnx::Detection::Detection> PoseDetector::detectTile(
+      const Onnx::ModelRole& role, const Onnx::ImageView& src,
+      Onnx::ModelDomain target, int keep_class, Onnx::OnnxRunContext* ctx_override,
+      float score_thr, int x, int y, int tw, int th)
+{
+  const int W = src.w, H = src.h;
+  const int rb = src.rowBytes();
+  const Onnx::ImageView tile{
+      src.data + static_cast<size_t>(y) * rb + static_cast<size_t>(x) * src.channels,
+      tw, th, src.channels, rb};
+  auto td = detectRegion(role, tile, target, keep_class, ctx_override, score_thr);
+  // Tile-normalized -> frame-normalized.
+  const float sx = float(tw) / W, sy = float(th) / H;
+  const float ox = float(x) / W, oy = float(y) / H;
+  for(auto& d : td)
+  {
+    d.xc = ox + d.xc * sx;
+    d.yc = oy + d.yc * sy;
+    d.w *= sx;
+    d.h *= sy;
+    for(auto& kp : d.keypoints)
+      kp = {ox + kp.x * sx, oy + kp.y * sy};
+  }
+  return td;
+}
+
 std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
     const Onnx::ModelRole& role, const Onnx::ImageView& src, Onnx::ModelDomain target,
     int keep_class, Onnx::OnnxRunContext* ctx_override, float score_thr, int tile_budget)
@@ -132,8 +193,6 @@ std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
   // edge is whole in its neighbour; the duplicates merge below.
   Onnx::Detection::tileGrid(src.w, src.h, rows, m_tiles);
   const int nt = static_cast<int>(m_tiles.size());
-  const int W = src.w, H = src.h;
-  const int rb = src.rowBytes();
   // All tiles, or the next tile_budget of a rolling scan.
   const int n_run = tile_budget > 0 ? std::min(tile_budget, nt) : nt;
   const int first = tile_budget > 0 ? m_tile_cursor % nt : 0;
@@ -142,23 +201,10 @@ std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
   for(int k = 0; k < n_run; ++k)
   {
     const auto& t = m_tiles[(first + k) % nt];
-    const Onnx::ImageView tile{
-        src.data + static_cast<size_t>(t.y) * rb + static_cast<size_t>(t.x) * src.channels,
-        t.w, t.h, src.channels, rb};
-    auto td = detectRegion(role, tile, target, keep_class, ctx_override, score_thr);
-    // Tile-normalized -> frame-normalized.
-    const float sx = float(t.w) / W, sy = float(t.h) / H;
-    const float ox = float(t.x) / W, oy = float(t.y) / H;
+    auto td = detectTile(role, src, target, keep_class, ctx_override, score_thr,
+                         t.x, t.y, t.w, t.h);
     for(auto& d : td)
-    {
-      d.xc = ox + d.xc * sx;
-      d.yc = oy + d.yc * sy;
-      d.w *= sx;
-      d.h *= sy;
-      for(auto& kp : d.keypoints)
-        kp = {ox + kp.x * sx, oy + kp.y * sy};
       tiled.push_back(std::move(d));
-    }
   }
   // IoU is invariant to the per-axis scaling of normalized coordinates, so the
   // merge runs on them directly. People overlap in crowds: a looser overlap,

@@ -42,9 +42,71 @@ static void clearEvidence(DetectedPose& p)
   for(auto& k : p.world) k.confidence = 0.f;
 }
 
+// Keep identity memory independent from the grace period for generating output.
+// A numeric ID is evidence, not authority: after occlusion even an established
+// track can be matched to a small object inside the old crop.
+int PoseDetector::lockedPrimary() const
+{
+  const auto& a = m_follow_pose.box;
+  const float age = std::max(0.f, float(m_arrival_seconds - m_follow_seen));
+  const float dx = std::clamp(m_follow_vx * std::min(age, .1f), -.12f, .12f);
+  const float dy = std::clamp(m_follow_vy * std::min(age, .1f), -.12f, .12f);
+  const float aspect = float(std::max(1, m_frame_w)) / std::max(1, m_frame_h);
+  const float size = std::max(a.w * aspect, a.h);
+  const bool edge = a.x < 0.f || a.y < 0.f || a.x + a.w > 1.f || a.y + a.h > 1.f;
+  const float floor = inputs.lock_span.value;
+  int best = -1;
+  float cost = 1e9f;
+  for(int i = 0; i < int(m_instances.size()); ++i)
+  {
+    const auto& p = m_instances[i];
+    const auto& b = p.box;
+    const bool same = p.track_id == m_primary_id;
+    if(!(p.mean_confidence > 0.f && b.w > 0.f && b.h > 0.f)
+       || std::max(b.w * aspect, b.h) < floor)
+      continue;
+    const float area = b.w * b.h;
+    if(m_follow_seen < 0.)
+    {
+      if(-area < cost)
+      {
+        best = i;
+        cost = -area;
+      }
+      continue;
+    }
+    if(p.class_id != m_follow_pose.class_id)
+      continue;
+    const float ratio = area / std::max(1e-8f, m_lock_area);
+    const float x = b.x - a.x + .5f * (b.w - a.w) - dx;
+    const float y = b.y - a.y + .5f * (b.h - a.h) - dy;
+    const float distance = std::hypot(x * aspect, y) / std::max(.001f, size);
+    // Search expands with elapsed time, but an unrelated smaller bystander
+    // never becomes a good match just because the timeout expired.
+    const float radius = (same ? .52f : .32f) + std::min(1.35f, age * 2.f);
+    // A cropped subject may re-enter after the camera zooms out. Only
+    // relax scale near a clipped edge after an actual interruption.
+    const bool returning = age > .35f && ((edge && distance < .85f && !same)
+                                         || (floor > 0.f && distance < 1.25f));
+    if(!(ratio >= (returning ? .14f : .29f) && ratio <= 5.f && distance <= radius))
+      continue;
+    if(!same && (age > 2.f || !supportsChallenge(p)))
+      continue;
+    const float score = distance + .25f * std::abs(std::log(ratio)) - (same ? .65f : 0.f);
+    if(score < cost)
+    {
+      cost = score;
+      best = i;
+    }
+  }
+  return best;
+}
+
 bool PoseDetector::waitingForTarget() const
 {
-  return inputs.track_ids.value && inputs.primary_selection.value == PrimarySelection::Follow
+  return inputs.track_ids.value
+         && (inputs.primary_selection.value == PrimarySelection::Follow
+             || inputs.primary_selection.value == PrimarySelection::Lock)
          && inputs.follow_grace.value > 0 && m_follow_seen >= 0.
          && m_follow_layout == int(inputs.skeleton_type.value)
          && m_arrival_seconds >= m_follow_seen
@@ -573,6 +635,9 @@ void PoseDetector::runMultiInstance(
   }
   const int n_tracked = static_cast<int>(m_rois.size());
 
+  const bool search = inputs.local_redetection.value && inputs.track_roi.value
+                      && inputs.primary_selection.value == PrimarySelection::Lock
+                      && m_follow_seen >= 0. && m_arrival_seconds - m_follow_seen <= 2.;
   const bool detect
       = (merge || priority)
             ? (n_tracked == 0 || m_frames_since_detect >= detect_cadence)
@@ -592,6 +657,19 @@ void PoseDetector::runMultiInstance(
     // for nesting: in a crowd, one person's box often lies within another's.
     m_dets = Onnx::Detection::nms(
         std::move(m_dets), 0.45f, role.domain == Onnx::ModelDomain::Body ? 0.f : 0.8f);
+    if(search)
+    {
+      const auto& box = m_follow_pose.box;
+      const Onnx::ROI::Rect expected{(box.x + .5f * box.w) * W, (box.y + .5f * box.h) * H,
+                                     box.w * W, box.h * H, 0.f};
+      const bool supported = priority && std::any_of(
+          proposed.begin(), proposed.begin() + n_tracked, [&](const LandmarkWindow& win) {
+            return roiOverlap(win.rect, expected) > .35f
+                   && m_arrival_seconds - win.confirmed < .001 * inputs.search_delay.value;
+          });
+      if(!supported)
+        searchTarget(role, src);
+    }
     if(m_dets.empty() && n_tracked == 0)
     {
       m_window_count = 0;
@@ -841,6 +919,7 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
   for(auto& pose : m_instances)
     fillBoxFromKeypoints(pose);
 
+  const bool lock = inputs.track_ids.value && inputs.primary_selection.value == PrimarySelection::Lock;
   if(do_track)
   {
     // The tracker owns per-id One-Euro smoothing (no cross-identity bleed).
@@ -881,6 +960,8 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     // A/B-compared; defaults reproduce the pre-gate baseline.
     cfg.motion_gate = inputs.motion_gate.value;
     cfg.gate_relax_on_reid = inputs.reid_override.value;
+    cfg.gate_size = lock;
+    cfg.max_size_ratio = 3.f;
     cfg.symmetry = symmetryOf(m_landmark_role, inputs.bilateral.value);
     cfg.joint_speed = inputs.joint_gate.value ? float(inputs.joint_speed.value) : 0.f;
     cfg.aspect = float(m_frame_w) / std::max(1, m_frame_h);
@@ -1068,8 +1149,9 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     for(auto& pose : m_instances)
       remapPose(pose);
 
-  int primary = selectPrimary(
-      m_instances, inputs.primary_selection.value, inputs.subject_id.value, m_primary_id);
+  int primary = lock ? (do_track ? lockedPrimary() : -1)
+                     : selectPrimary(m_instances, inputs.primary_selection.value,
+                                     inputs.subject_id.value, m_primary_id);
   if (inputs.landmark_priority.value
       && inputs.primary_selection.value == PrimarySelection::Follow
       && primary >= 0 && m_primary_id >= 0
@@ -1102,12 +1184,14 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
   // Never feed a held/predicted primary into Poses, association or the filters.
   const bool follow = inputs.primary_selection.value == PrimarySelection::Follow
                       && inputs.track_ids.value && inputs.follow_grace.value > 0;
-  const bool missing = !do_track || std::none_of(m_instances.begin(), m_instances.end(),
+  const bool missing = lock ? primary < 0 : !do_track || std::none_of(
+      m_instances.begin(), m_instances.end(),
       [this](const auto& p) { return p.track_id == m_primary_id; });
   const bool waiting = missing && waitingForTarget();
   if(waiting || (follow && !do_track)) primary = -1;
-  if(!waiting) m_primary_id = primary < 0 ? -1 : m_instances[primary].track_id;
-  if(follow && primary >= 0)
+  if(!waiting && (!lock || primary >= 0))
+    m_primary_id = primary < 0 ? -1 : m_instances[primary].track_id;
+  if((lock || follow) && primary >= 0)
   {
     const auto& current = m_instances[primary];
     const double dt = m_arrival_seconds - m_follow_seen;
@@ -1119,9 +1203,22 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
       m_follow_vx = float((b.x - a.x + .5f * (b.w - a.w)) / dt);
       m_follow_vy = float((b.y - a.y + .5f * (b.h - a.h)) / dt);
     }
+    if(lock)
+    {
+      const float area = current.box.w * current.box.h;
+      const float blend = dt > 0. ? std::min(1.f, float(dt * 7.)) : 1.f;
+      m_lock_area = m_follow_seen < 0. ? area : std::lerp(m_lock_area, area, blend);
+    }
     m_follow_pose = current;
     m_follow_seen = m_arrival_seconds;
     m_follow_layout = int(inputs.skeleton_type.value);
+  }
+  else if(lock && m_follow_seen >= 0.)
+  {
+    // Other subjects may still have healthy ROIs. Do not wait a full
+    // detector cadence before searching for the one that was actually lost.
+    if(inputs.local_redetection.value && m_arrival_seconds - m_follow_seen <= 2.)
+      m_frames_since_detect = inputs.detector_cadence.value;
   }
   else if(!waiting)
     m_follow_seen = -1.;
