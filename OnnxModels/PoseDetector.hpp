@@ -251,6 +251,9 @@ struct LandmarkWindow
   Onnx::ROI::Rect rect;
   Onnx::Vec2 offset{};
   float score{};
+  double confirmed{-1.};
+  Onnx::Vec2 anchorSize{}; // raw detector extent before aspect-ratio padding
+  float quality{};
 };
 
 struct PoseDetector : OnnxObject
@@ -670,6 +673,16 @@ public:
     {
       halp_meta(description, "Raw peak corresponding to full confidence, before clipping. Only affects peak scores. Use 1 for native MMPose scores.");
     } peak_scale;
+    struct : halp::toggle<"Landmark Priority">
+    {
+      halp_meta(description, "Track ROI: keep a supported top-down crop through detector misses and inconsistent replacements. Follow protects the current ID against oversized challengers.");
+      bool value = false;
+    } landmark_priority;
+    struct : halp::toggle<"Bilateral Correction">
+    {
+      halp_meta(description, "Joint Gate: compare mirrored chain assignments before smoothing. Requires recent confident measurements of both sides.");
+      bool value = false;
+    } bilateral;
 
   } inputs;
 
@@ -780,6 +793,7 @@ public:
         halp::item<&ins::simcc_peaks> simcc_peaks;
         halp::item<&ins::validate_simcc> validate_simcc;
         halp::item<&ins::peak_scale> peak_scale;
+        halp::item<&ins::landmark_priority> landmark_priority;
       } roi;
 
       halp::spacing sp2{.width = 12, .height = 1};
@@ -794,6 +808,7 @@ public:
         halp::item<&ins::strict_confirm> strict_confirm;
         halp::item<&ins::reid_override> reid_override;
         halp::item<&ins::joint_gate> joint_gate;
+        halp::item<&ins::bilateral> bilateral;
         halp::item<&ins::joint_speed> joint_speed;
       } gates;
     } tracking_tab;
@@ -1171,6 +1186,8 @@ private:
   std::array<LandmarkWindow, 16> m_windows{};
   int m_window_count{};
   int m_primary_id{-1};
+  int m_challenger{-1};
+  double m_challenge_since{-1.};
   Onnx::JointGate m_joint_gate;
   DetectedPose m_follow_pose{};
   double m_follow_seen{-1.};
@@ -1178,7 +1195,7 @@ private:
   int m_follow_layout{-1};
   bool waitingForTarget() const;
   int m_frame_w{}, m_frame_h{};
-  bool m_was_multi{}, m_was_roi{};
+  bool m_was_multi{}, m_was_roi{}, m_was_priority{};
   CropOrientation m_orientation{};
   bool m_tracking{false};               // valid ROI carried from prev frame?
   Onnx::RectSmoother m_roi_smoother;    // temporal ROI stabilization

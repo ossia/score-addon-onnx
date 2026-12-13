@@ -208,6 +208,7 @@ struct Config
   float stitch_grow = 0.25f;
   float display_amount{}; // >1: extra smoothing for publication only
   double arrival_seconds{};
+  Symmetry symmetry{};
   float joint_speed{}; // 0 disables the independent landmark gate
   float aspect{1.f};
   std::span<const Skel::Bone> edges{};
@@ -866,7 +867,7 @@ private:
     {
       t.gated_world = d.world;
       t.joint_gate.apply(t.kpts, t.gated_world, t.observed_at, _cfg.aspect,
-                         _cfg.joint_speed, _cfg.edges);
+                         _cfg.joint_speed, _cfg.edges, _cfg.symmetry);
     }
     else
       t.joint_gate.reset();

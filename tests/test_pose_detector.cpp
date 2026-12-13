@@ -2507,3 +2507,96 @@ TEST_CASE("SimCC support distinguishes a mode from saturation and competing peak
   CHECK(decodeOne().confidence == 0.f);
   CHECK(decode(x, y, 1, 8, 8, 4, 4, 2.f, true).front().confidence == .4f);
 }
+
+TEST_CASE(
+    "Bilateral matching moves whole distal chains and their world payload",
+    "[pose][gate]")
+{
+  using namespace Onnx;
+  using K = OnnxModels::PoseKeypoint;
+  auto test =
+      [](int count, Symmetry domain, int a, int b, int c, int d, int e, int f)
+  {
+    JointGate gate;
+    std::vector<K> k(count, {.5f, .4f, 0.f, .9f});
+    k[a].x = .34f;
+    k[b].x = .66f;
+    k[c].x = .26f;
+    k[d].x = .74f;
+    k[e].x = .22f;
+    k[f].x = .78f;
+    for (int i = 0; i < count; ++i)
+      k[i].z = float(i);
+    auto world = k;
+    auto step
+        = [&](double t) { gate.apply(k, world, t, 1.f, 20.f, {}, domain); };
+    step(0.);
+    for (auto [l, r] : {std::pair{a, b}, std::pair{c, d}, std::pair{e, f}})
+    {
+      std::swap(k[l], k[r]);
+      std::swap(world[l], world[r]);
+    }
+    AllocCounter::begin(1);
+    step(.033);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+    for (int i : {a, b, c, d, e, f})
+    {
+      CHECK(k[i].z == float(i));
+      CHECK(world[i].z == float(i));
+      CHECK(k[i].confidence > 0.f);
+    }
+    std::swap(k[a], k[b]);
+    std::swap(k[c], k[d]);
+    step(1.); // no assignment across a discontinuity
+    CHECK(k[a].z == float(b));
+  };
+  test(133, Symmetry::Body, 13, 14, 15, 16, 17, 20);
+  test(133, Symmetry::Body, 7, 8, 9, 10, 91, 112);
+  test(33, Symmetry::Body, 25, 26, 27, 28, 31, 32);
+  test(68, Symmetry::Face, 36, 45, 39, 42, 37, 44);
+  test(98, Symmetry::Face, 60, 72, 64, 68, 96, 97);
+}
+
+TEST_CASE(
+    "Chain matching tolerates a missing paw and preserves real crossings",
+    "[pose][gate]")
+{
+  using namespace Onnx;
+  using K = OnnxModels::PoseKeypoint;
+  JointGate gate;
+  std::vector<K> k(17, {.5f, .5f, 0.f, .9f}), world;
+  k[6].x = .35f;
+  k[9].x = .65f;
+  k[7].x = .25f;
+  k[10].x = .75f;
+  auto step = [&](double t)
+  { gate.apply(k, world, t, 1.f, 20.f, {}, Symmetry::Animal); };
+  step(0.);
+  std::swap(k[6], k[9]);
+  std::swap(k[7], k[10]);
+  k[10].confidence = 0.f;
+  step(.033);
+  CHECK(k[6].x < .5f);
+  CHECK(k[7].confidence == 0.f);
+  CHECK(k[10].confidence > 0.f);
+  k[6] = k[9];
+  k[7] = k[10];
+  step(.066);
+  CHECK(k[6].confidence == 0.f);
+  CHECK(k[7].confidence == 0.f);
+  CHECK(k[10].confidence > 0.f);
+  // Gradually move both paws across one another, with elbows still distinct.
+  k[6] = {.35f, .5f, 0.f, .9f};
+  k[7] = {.25f, .5f, 0.f, .9f};
+  step(1.);
+  for (int i = 1; i <= 10; ++i)
+  {
+    k[7].x = .25f + .04f * i;
+    k[10].x = .75f - .04f * i;
+    step(1. + i / 30.);
+    CHECK(k[6].x < k[9].x);
+    CHECK(k[7].confidence > 0.f);
+  }
+  CHECK(k[7].x > k[10].x);
+}

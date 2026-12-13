@@ -192,6 +192,8 @@ void applyPreset(
       case 49: in.follow_grace.value = i; break;
       case 50: in.validate_simcc.value = b; break;
       case 51: in.peak_scale.value = f; break;
+      case 52: in.landmark_priority.value = b; break;
+      case 53: in.bilateral.value = b; break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })

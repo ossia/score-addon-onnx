@@ -696,3 +696,43 @@ TEST_CASE("Landmark feedback retains detector scale, offset and orientation", "[
   data[4 * (16 * 36 + 16) + 1] = 20;
   CHECK(hasCropDetail(src, r));
 }
+
+TEST_CASE(
+    "Landmark priority rejects a spurious expansion, not horizontal subjects",
+    "[pose][roi]")
+{
+  using namespace OnnxModels;
+  LandmarkWindow win{{1075, 583, 435, 580, 0}, {}, .54f, 0., {233, 464}, .9f};
+  const Onnx::ROI::Rect barrier{723, 610, 1737, 2316, 0};
+  CHECK(conflictingProposal(win, barrier, {1390, 347}));
+  CHECK_FALSE(confirmWindow(win, barrier, {1390, 347}, .95f, .2));
+  CHECK(win.rect.w == 435.f);
+  CHECK(win.confirmed == 0.);
+  CHECK(supportedWindow(win, .5));
+  CHECK_FALSE(supportedWindow(win, 2.));
+  CHECK_FALSE(supportedWindow(win, -1.));
+  CHECK_FALSE(conflictingProposal(win, {100, 900, 500, 666, 0}, {400, 100}));
+  LandmarkWindow horizontal{
+      {500, 600, 500, 666, 0}, {}, .6f, 1., {400, 100}, .8f};
+  REQUIRE(confirmWindow(
+      horizontal, {540, 610, 520, 693, 0}, {416, 105}, .7f, 1.2));
+  CHECK(horizontal.rect.cx == 510.f);
+  CHECK(horizontal.confirmed == 1.2);
+  CHECK(horizontal.rect.w == 505.f);
+  CHECK_FALSE(confirmWindow(win, {50, 50, 430, 577, 0}, {230, 460}, .9f, 1.3));
+
+  Onnx::ModelRole role{};
+  role.domain = Onnx::ModelDomain::Body;
+  std::array<PoseKeypoint, 17> k{};
+  for (auto& p : k)
+    p = {.55f, .5f, 0.f, .8f};
+  k[11].confidence = k[12].confidence = 0.f;
+  REQUIRE(followLandmarks(
+      win, role, k, 1920, 1080, false, CropOrientation::Auto, true));
+  CHECK(win.rect.cx == 1075.f);
+  for (auto& p : k)
+    p.x = 0.f;
+  CHECK_FALSE(followLandmarks(
+      win, role, k, 1920, 1080, false, CropOrientation::Auto, true));
+  CHECK_FALSE(supportedWindow(win, .4));
+}

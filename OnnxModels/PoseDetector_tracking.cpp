@@ -5,6 +5,24 @@
 namespace OnnxModels
 {
 
+static Onnx::Symmetry symmetryOf(const Onnx::ModelRole& role, bool enabled)
+{
+  if (!enabled)
+    return Onnx::Symmetry::Off;
+  using D = Onnx::ModelDomain;
+  switch (role.domain)
+  {
+    case D::Body:
+      return Onnx::Symmetry::Body;
+    case D::Animal:
+      return Onnx::Symmetry::Animal;
+    case D::Face:
+      return Onnx::Symmetry::Face;
+    default:
+      return Onnx::Symmetry::Off;
+  }
+}
+
 static std::span<const Onnx::Skel::Bone> gateEdges(const Onnx::ModelRole& role, size_t n)
 {
   using namespace Onnx::Skel;
@@ -200,9 +218,14 @@ void PoseDetector::smooth3D(DetectedPose& pose, bool weight_world_visibility)
 void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold, bool weight_world_visibility)
 {
   if(inputs.joint_gate.value)
-    m_joint_gate.apply(pose.keypoints, pose.world, m_arrival_seconds,
-                       float(m_frame_w) / std::max(1, m_frame_h), inputs.joint_speed.value,
-                       gateEdges(m_landmark_role, pose.keypoints.size()));
+    m_joint_gate.apply(
+        pose.keypoints,
+        pose.world,
+        m_arrival_seconds,
+        float(m_frame_w) / std::max(1, m_frame_h),
+        inputs.joint_speed.value,
+        gateEdges(m_landmark_role, pose.keypoints.size()),
+        symmetryOf(m_landmark_role, inputs.bilateral.value));
   else
     m_joint_gate.reset();
   m_temporal.add(pose.track_id, pose.keypoints, pose.world);
@@ -452,6 +475,8 @@ void PoseDetector::runMultiInstance(
   const bool hands = role.domain == Onnx::ModelDomain::Hand;
   const bool hand_topdown = hands && role.kind != Onnx::ModelKind::HandLandmark;
   const bool bounded = topDownFeedback(role) && !hands && inputs.track_roi.value;
+  const bool priority = bounded && inputs.landmark_priority.value;
+  std::array<LandmarkWindow, 16> proposed{};
   const bool roi_trackable
       = role.kind == Onnx::ModelKind::BlazePoseLandmark
         || role.kind == Onnx::ModelKind::HandLandmark
@@ -469,10 +494,9 @@ void PoseDetector::runMultiInstance(
   // every live hand keeps its landmark-derived ROI every frame, and the
   // detector (every Detector Cadence frames, or when no hand is tracked) only
   // ADDS the hands no tracked ROI covers. The Detector Tiles are then scanned
-  // a few per detection pass instead of all at once: a found hand stays
-  // tracked, so the scan only has to find new ones. The other kinds keep the
-  // alternation below: tracked ROIs between detections, detections only on a
-  // detection frame.
+  // a few per detection pass instead of all at once. Landmark Priority also
+  // merges top-down windows, but validates each detector correction against
+  // its previous framing instead of replacing the tracked batch.
   const bool merge = inputs.track_roi.value
                      && (role.kind == Onnx::ModelKind::HandLandmark || hand_topdown);
 
@@ -480,8 +504,27 @@ void PoseDetector::runMultiInstance(
   const bool use_track_rois
       = inputs.track_roi.value && roi_trackable && !m_tracker.tracks().empty()
         && (merge || m_frames_since_detect + 1 < detect_cadence);
-  if(bounded && m_window_count > 0 && m_window_count <= max_inst
-     && m_frames_since_detect + 1 < detect_cadence)
+  if (priority)
+  {
+    ++m_frames_since_detect;
+    for (int j = 0; j < m_window_count && int(m_rois.size()) < max_inst; ++j)
+    {
+      const auto& win = m_windows[j];
+      if (!supportedWindow(win, m_arrival_seconds)
+          || !hasCropDetail(src, win.rect))
+      {
+        m_frames_since_detect = detect_cadence;
+        continue;
+      }
+      proposed[m_rois.size()] = win;
+      m_rois.push_back(win.rect);
+      m_roi_scores.push_back(win.score);
+      m_roi_refine.push_back(false);
+    }
+  }
+  else if (
+      bounded && m_window_count > 0 && m_window_count <= max_inst
+      && m_frames_since_detect + 1 < detect_cadence)
   {
     ++m_frames_since_detect;
     for(int i = 0; i < m_window_count; ++i)
@@ -521,8 +564,9 @@ void PoseDetector::runMultiInstance(
   const int n_tracked = static_cast<int>(m_rois.size());
 
   const bool detect
-      = merge ? (n_tracked == 0 || m_frames_since_detect >= detect_cadence)
-              : m_rois.empty();
+      = (merge || priority)
+            ? (n_tracked == 0 || m_frames_since_detect >= detect_cadence)
+            : m_rois.empty();
   if(detect)
   {
     m_frames_since_detect = 0;
@@ -544,7 +588,7 @@ void PoseDetector::runMultiInstance(
       coastOrPassthrough(draw, src);
       return;
     }
-    if(static_cast<int>(m_dets.size()) > max_inst)
+    if (!priority && static_cast<int>(m_dets.size()) > max_inst)
     {
       std::partial_sort(
           m_dets.begin(), m_dets.begin() + max_inst, m_dets.end(),
@@ -553,7 +597,7 @@ void PoseDetector::runMultiInstance(
     }
     for(const auto& d : m_dets)
     {
-      if(static_cast<int>(m_rois.size()) >= max_inst)
+      if (!priority && static_cast<int>(m_rois.size()) >= max_inst)
         break;
       auto r = detectionRect(role, d, W, H);
       if(!rectValid(r, W, H, hands))
@@ -562,6 +606,37 @@ void PoseDetector::runMultiInstance(
         refreshOrientation(r, role, m_orientation, std::span(m_windows).first(m_window_count));
       if((bounded || inputs.joint_gate.value) && !hasCropDetail(src, r))
         continue;
+      if (priority)
+      {
+        const Onnx::Vec2 size{d.w * W, d.h * H};
+        int best = -1;
+        float overlap = .3f;
+        bool conflict = false;
+        for (int j = 0; j < n_tracked; ++j)
+        {
+          const float iou = roiOverlap(m_rois[j], r);
+          if (iou > overlap)
+          {
+            overlap = iou;
+            best = j;
+          }
+          conflict |= conflictingProposal(proposed[j], r, size);
+        }
+        if (best >= 0)
+        {
+          auto& win = proposed[best];
+          if (win.confirmed != m_arrival_seconds
+              && confirmWindow(win, r, size, d.score, m_arrival_seconds))
+          {
+            m_rois[best] = win.rect;
+            m_roi_scores[best] = win.score;
+          }
+          continue;
+        }
+        if (conflict || int(m_rois.size()) >= max_inst)
+          continue;
+        proposed[m_rois.size()] = {r, {}, d.score, m_arrival_seconds, size};
+      }
       // A hand already tracked: its landmark ROI is the better crop.
       const bool covered = std::any_of(
           m_rois.begin(), m_rois.begin() + n_tracked,
@@ -587,7 +662,8 @@ void PoseDetector::runMultiInstance(
   // When separating SimCC instance and joint evidence, associate the
   // detector-anchored window, not an extent that collapses when only a few
   // peaks survive. Keep the same center and undo top-down crop padding.
-  if(inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose)
+  if ((inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose)
+      || (priority && role.domain == Onnx::ModelDomain::Body))
   {
     for(size_t i = 0; i < m_instances.size(); ++i)
     {
@@ -600,7 +676,27 @@ void PoseDetector::runMultiInstance(
   // m_instance_roi still addresses this batch here, before filtering,
   // association, remapping and rendering. Never feed a held pose back in.
   m_window_count = 0;
-  if(bounded && m_instances.size() == m_rois.size())
+  if (priority)
+  {
+    for (size_t i = 0; i < m_instances.size(); ++i)
+    {
+      const int j = m_instance_roi[i];
+      auto& win = proposed[j];
+      if (followLandmarks(
+              win,
+              role,
+              m_instances[i].keypoints,
+              W,
+              H,
+              j >= n_tracked,
+              m_orientation,
+              true))
+        m_windows[m_window_count++] = win;
+      else
+        m_frames_since_detect = detect_cadence;
+    }
+  }
+  else if (bounded && m_instances.size() == m_rois.size())
   {
     m_window_count = int(m_rois.size());
     for(size_t i = 0; i < m_instances.size(); ++i)
@@ -775,6 +871,7 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
     // A/B-compared; defaults reproduce the pre-gate baseline.
     cfg.motion_gate = inputs.motion_gate.value;
     cfg.gate_relax_on_reid = inputs.reid_override.value;
+    cfg.symmetry = symmetryOf(m_landmark_role, inputs.bilateral.value);
     cfg.joint_speed = inputs.joint_gate.value ? float(inputs.joint_speed.value) : 0.f;
     cfg.aspect = float(m_frame_w) / std::max(1, m_frame_h);
     cfg.edges = gateEdges(m_landmark_role, m_instances.empty() ? 0 : m_instances.front().keypoints.size());
@@ -963,6 +1060,34 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
 
   int primary = selectPrimary(
       m_instances, inputs.primary_selection.value, inputs.subject_id.value, m_primary_id);
+  if (inputs.landmark_priority.value
+      && inputs.primary_selection.value == PrimarySelection::Follow
+      && primary >= 0 && m_primary_id >= 0
+      && m_instances[primary].track_id != m_primary_id)
+  {
+    const int incumbent = selectPrimary(
+        m_instances, PrimarySelection::TrackID, m_primary_id, m_primary_id);
+    const auto& candidate = m_instances[primary];
+    if (incumbent >= 0 && do_track && supportsChallenge(candidate))
+    {
+      if (m_challenger != candidate.track_id
+          || m_arrival_seconds < m_challenge_since)
+      {
+        m_challenger = candidate.track_id;
+        m_challenge_since = m_arrival_seconds;
+      }
+      if (m_arrival_seconds - m_challenge_since < .10)
+        primary = incumbent;
+    }
+    else
+    {
+      if (incumbent >= 0)
+        primary = incumbent;
+      m_challenger = -1;
+    }
+  }
+  else
+    m_challenger = -1;
   // A competing detection is not evidence that the primary has returned.
   // Never feed a held/predicted primary into Poses, association or the filters.
   const bool follow = inputs.primary_selection.value == PrimarySelection::Follow

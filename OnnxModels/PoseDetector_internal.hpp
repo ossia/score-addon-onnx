@@ -472,6 +472,29 @@ inline int selectPrimary(
   return winner;
 }
 
+// Do not promote a large box unless a meaningful portion is occupied by
+// observed landmarks. Box-only detection has no landmark evidence to test.
+inline bool supportsChallenge(const DetectedPose& pose)
+{
+  if (pose.keypoints.empty())
+    return true;
+  float x0 = 1.f, y0 = 1.f, x1 = 0.f, y1 = 0.f;
+  int count = 0;
+  for (const auto& p : pose.keypoints)
+  {
+    if (!(p.confidence >= .15f))
+      continue;
+    ++count;
+    x0 = std::min(x0, p.x);
+    x1 = std::max(x1, p.x);
+    y0 = std::min(y0, p.y);
+    y1 = std::max(y1, p.y);
+  }
+  return count >= 5
+         && std::max(x1 - x0, y1 - y0)
+                > .3f * std::max(pose.box.w, pose.box.h);
+}
+
 // Top-down regressors can return a plausible pose even on an empty crop. They
 // need a bounded interval between detector checks, unlike a presence-gated
 // MediaPipe graph. Keep InstantHMR upright: its camera conditioning assumes it.
@@ -526,16 +549,24 @@ inline float roiOverlap(const Onnx::ROI::Rect& a, const Onnx::ROI::Rect& b)
 // not a new bbox on each iteration. Raw, native points only: a remap or extra
 // display smoothing must not affect the next inference.
 inline bool followLandmarks(
-    LandmarkWindow& window, const Onnx::ModelRole& role,
-    std::span<const PoseKeypoint> points, int w, int h, bool fresh, CropOrientation orientation)
+    LandmarkWindow& window,
+    const Onnx::ModelRole& role,
+    std::span<const PoseKeypoint> points,
+    int w,
+    int h,
+    bool fresh,
+    CropOrientation orientation,
+    bool priority = false)
 {
   auto& r = window.rect;
   const bool human = role.domain == Onnx::ModelDomain::Body
                      && (points.size() == 17 || points.size() == 133);
   if(human)
     points = points.first(17);
-  auto valid = [](const PoseKeypoint& k) {
-    return finitef(k.x) && finitef(k.y) && finitef(k.confidence) && k.confidence >= .2f;
+  auto valid = [priority](const PoseKeypoint& k)
+  {
+    return finitef(k.x) && finitef(k.y) && finitef(k.confidence)
+           && k.confidence >= (priority ? .13f : .2f);
   };
   float x = 0.f, y = 0.f;
   int n = 0;
@@ -551,7 +582,24 @@ inline bool followLandmarks(
     y += k.y * h;
     ++n;
   }
-  if(n < (human ? 4 : 5))
+  if (priority)
+  {
+    // Test the native landmarks, not a detector-derived instance score.
+    // Arm/leg extensions may leave the crop; require a supported core.
+    int inside = 0;
+    for (const auto& k : points)
+      if (valid(k) && std::abs(k.x * w - r.cx) <= .55f * r.w
+          && std::abs(k.y * h - r.cy) <= .55f * r.h)
+        ++inside;
+    window.quality = float(inside) / std::max(1, int(points.size()));
+    if (window.quality < .28f)
+      return false;
+  }
+  // An incomplete torso shifts its centroid by half a torso. Keep the last
+  // verified framing rather than chase the subset or drop a well-supported pose.
+  if (priority && human && !fresh && n < 4 && window.quality >= .45f)
+    return true;
+  if (n < (human ? (priority ? 2 : 4) : 5))
     return false;
   x /= n;
   y /= n;
@@ -570,7 +618,7 @@ inline bool followLandmarks(
       r.cy = y;
     }
   }
-  if(human && orientation == CropOrientation::Auto)
+  if (human && n == 4 && orientation == CropOrientation::Auto)
   {
     // Flip upside-down bodies without exchanging the long/short axes or
     // chasing ordinary torso lean. Keep orientation near horizontal.
@@ -579,6 +627,62 @@ inline bool followLandmarks(
       r.angle = dy > 0.f ? float(M_PI) : 0.f;
   }
   return rectValid(r, w, h, role.domain == Onnx::ModelDomain::Hand);
+}
+
+// Landmark-first refresh. Keep the detector's raw scale separate from the
+// padded network rect: padding destroys the aspect of a wide false positive.
+inline bool supportedWindow(const LandmarkWindow& win, double now)
+{
+  return win.quality >= .28f && win.confirmed >= 0. && now >= win.confirmed
+         && now - win.confirmed <= (win.quality >= .65f ? 1.85 : .85);
+}
+
+inline bool conflictingProposal(
+    const LandmarkWindow& win,
+    const Onnx::ROI::Rect& proposal,
+    Onnx::Vec2 size)
+{
+  const auto& r = win.rect;
+  const float dw = size.x / std::max(1.f, win.anchorSize.x);
+  const float dh = size.y / std::max(1.f, win.anchorSize.y);
+  const bool expanded = dw * dh > 2.8f
+                        || (std::max(dw, dh) > 2.2f
+                            && std::max(dw, dh) > 2.f * std::min(dw, dh));
+  // Not an absolute aspect limit. A new, disjoint horizontal subject is fine.
+  return expanded
+         && std::abs(r.cx - proposal.cx) < .55f * (size.x + win.anchorSize.x)
+         && std::abs(r.cy - proposal.cy) < .55f * (size.y + win.anchorSize.y);
+}
+
+inline bool confirmWindow(
+    LandmarkWindow& win,
+    const Onnx::ROI::Rect& r,
+    Onnx::Vec2 size,
+    float score,
+    double now)
+{
+  if (conflictingProposal(win, r, size) || roiOverlap(win.rect, r) < .4f)
+    return false;
+  auto& old = win.rect;
+  const float ratio = r.w / old.w;
+  if (ratio < .65f || ratio > 1.55f || r.h < .65f * old.h
+      || r.h > 1.55f * old.h)
+    return false;
+  // Re-anchor slowly on consistent evidence. Preserve the landmark offset;
+  // never resize from the network's own regressed extent.
+  const float k = .25f;
+  const float dx = k * (r.cx - old.cx), dy = k * (r.cy - old.cy);
+  old.cx += dx;
+  old.cy += dy;
+  win.offset.x += dx;
+  win.offset.y += dy;
+  old.w += k * (r.w - old.w);
+  old.h += k * (r.h - old.h);
+  win.anchorSize.x += k * (size.x - win.anchorSize.x);
+  win.anchorSize.y += k * (size.y - win.anchorSize.y);
+  win.confirmed = now;
+  win.score = score;
+  return true;
 }
 
 // Carry orientation only across a spatially unambiguous detector refresh.

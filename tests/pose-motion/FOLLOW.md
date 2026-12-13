@@ -224,3 +224,107 @@ has no raw peaks. Only RTMW-X gets scale 3.25 in the generated set; in the
 unscaled Follow trial it had 5 extreme aerial steps and 47 scored wrist
 matches. This is an empirical operating point for these weights, not a
 universal conversion or a reason to change existing face/hand calibration.
+
+## Landmark Priority and the aerial split
+
+Inlet 52 **Landmark Priority** (Tracking / ROI) changes the Track ROI refresh
+policy for detector-anchored top-down models. Supported windows are processed
+independently, including on discovery frames. Detector corrections are tested
+against raw pre-padding width, height, area, displacement and crop overlap.
+Consistent corrections adjust position and scale by 25%; a sudden expansion
+covering the previous subject does not get to start a competing track. There
+is no absolute aspect cutoff. A horizontal pose is valid. Native landmarks
+update the next center. A strong partial pose can retain the last crop without
+steering it from half a torso. A window must have detector confirmation within
+850 ms (1850 ms with at least 65% supported landmarks); these are caps on
+**crop reuse**, not permission to publish a frozen skeleton. A high-confidence
+regression on textured background can still be wrong. Follow requires 100 ms
+of sustained evidence for a larger challenger while the incumbent is present.
+Follow Grace remains the separate missing-target policy. Specialized hand and
+MediaPipe ROI loops retain their own rules.
+
+Inlet 53 **Bilateral Correction** (Tracking / Gates) uses Joint Gate's existing
+per-ID history before temporal and live smoothing. It compares confidence-
+weighted predicted displacement plus changes of segment lengths, not screen
+left vs right. Require three of four observed points and a decisive improvement
+for a swap. Ambiguous crossings are left alone. A collapsed duplicate can be
+invalidated without exchanging labels. Native COCO and WholeBody limbs,
+BlazePose limbs, AP-10K limb pairs and dlib-68 / WFLW-98 eyes have explicit
+layouts. Attached feet, hands, eyelids and corresponding world slots move
+with their chains. Unknown layouts and independent hand fingers aren't
+assumed symmetric. This is continuity, not proof of anatomical handedness:
+an initial mislabel can persist. Both inputs default off.
+
+Generate only the additional variants; keep the older Follow presets:
+
+```sh
+python tests/pose-motion/live_presets.py "$P" /tmp/pose-priority --priority
+```
+
+Use the replay procedure above starting at frame 0, the exact 1920x1080
+clip 8396794 and a single timestamp in seconds per line (`frame*1001/30000`).
+For the short fixture only the first 197 frames are required. Do not reset
+tracking at the start of the split. No source images or weights are included.
+
+```sh
+python tests/pose-motion/split_score.py priority-multiperson-rtmw-x.b.json --threshold .25 --guard-rtmw-x
+```
+
+The 26-frame guard measures primary output, positive-score frames, original
+ID retention, wrong-target duration (pelvis >120 px from the marked trajectory),
+box area discontinuities (>2.5x), simultaneous knee/ankle reversals and large
+projected bone length changes. These last three are indicators, not ground
+truth. 14 manual marks cover the supporting wrist, both ankles and pelvis;
+60 px tolerance, one-to-one matching for ankles. Scored matches also require
+positive pose score and the preset joint threshold. Use `--threshold .4` for
+ViTPose/CIGPose, `.15` for RTMPose, `.25` for RTMW-X and RTMW3D. The clip was
+used during development, not held out. No frame numbers or annotations are
+used by the C++ code.
+
+| Split frames 171–196 | Supporting wrist /14 before → after | Ankles /28 before → after | Scored wrist, ankles after | Fresh frames after |
+|---|---:|---:|---:|---:|
+| RTMW-X | 5 → 14 | 11 → 28 | 11, 26 | 26 |
+| RTMW3D | 5 → 14 | 7 → 28 | 12, 24 | 26 |
+| ViTPose | 8 → 12 | 18 → 27 | 9, 24 | 26 |
+| CIGPose-X | 5 → 8 | 10 → 25 | 4, 20 | 26 |
+| RTMPose | 0 → 4 | 3 → 23 | 4, 17 | 26 |
+| BlazePose Good | 7 → 9 | 25 → 26 | 9, 23 | 26 |
+
+All five multi-person rows kept the frame-171 ID throughout. RTMW-X went from
+12 to zero far-pelvis frames, three to zero area jumps and eight to one bone
+jumps. No simultaneous knee/ankle reversals were flagged in its corrected
+output. Full replays of the generated RTMW-X and RTMW3D files exactly matched
+the records from the corresponding harness overrides.
+
+| Full aerial (2074 frames) | Primary ID changes | >100 px steps | Half-frame steps | Scored wrists /65 |
+|---|---:|---:|---:|---:|
+| RTMW-X | 24 → 7 | 628 → 329 | 1 → 1 | 45 → 55 |
+| RTMW3D | 29 → 6 | 742 → 405 | 5 → 1 | 41 → 51 |
+| ViTPose | 35 → 9 | 1198 → 532 | 12 → 0 | 39 → 48 |
+| CIGPose-X | 27 → 9 | 1078 → 606 | 12 → 0 | 36 → 48 |
+| RTMPose | 35 → 10 | 951 → 520 | 7 → 17 | 16 → 23 |
+| BlazePose Good | single | 501 → 450 | 0 → 0 | 46 → 48 |
+
+All 17 residual RTMPose extremes coincide with ID changes; 14 pass both
+thresholds. Extending grace to 850 ms reduced these to 13 but lost 77
+positive-score frames for no additional wrist matches, so retain 200 ms.
+CIGPose-X uses cadence 5 instead of 4: 48 vs 38 scored wrists, 9 vs 8 primary
+changes. Distinct IDs are not labeled identity ground truth.
+
+| Blue stage (846 frames) | >100 px steps | Ankles /26 | Scored ankles /26 |
+|---|---:|---:|---:|
+| RTMW-X | 77 → 16 | 25 → 26 | 22 → 24 |
+| RTMW3D | 163 → 111 | 23 → 25 | 19 → 18 |
+| ViTPose | 259 → 278 | 25 → 21 | 21 → 18 |
+| CIGPose-X | 411 → 494 | 14 → 15 | 14 → 14 |
+| RTMPose | 35 → 44 | 1 → 1 | 1 → 1 |
+| BlazePose Good | 84 → 59 | 11 → 13 | 11 → 13 |
+
+Prefer the previous ViTPose for this stage clip. CIGPose-L/M and ViTPose
+WholeBody were exercised on the first 225 aerial frames only. With no
+Detection Hold, Peppa-Pig and multi-hand RTMPose Palm each produced 104/106
+nonblack outputs, no primary outputs on 14 black frames, and p95 translation-
+corrected deviations of 5.45 and 7.38 px. Single-hand Palm with Track ROI
+produced 106/106, 0/14 and 11.13 px. These are synthetic translation checks,
+not facial or finger accuracy on the aerial clip. The animal layout has
+synthetic tests only. Timings from concurrent GPU runs are not comparable.

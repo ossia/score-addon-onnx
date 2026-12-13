@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 
-def generate(source, dest):
+def generate(source, dest, priority=False):
     def read(name):
         return json.loads((source / (name + '.scp')).read_text())
 
@@ -48,13 +48,26 @@ def generate(source, dest):
         # Follow grace, not an independent coast on the multi-subject outlet,
         # owns missing detections. Do not pass stale hands/face to mappings.
         fields[30] = {'Int': 0}
-        write('live-' + name, data, fields)
+        if priority:
+            data['Name'] = label + ' — Landmark Priority'
+            if label == 'CIGPose-X':
+                fields[13] = {'Int': 5}
+            fields[52] = {'Bool': True}
+            fields[53] = {'Bool': True}
+        write(('priority-' if priority else 'live-') + name, data, fields)
 
     data = read('BlazePose Good')
     fields = dict(data['Preset'])
     data['Name'] = 'BlazePose Good — 224 tracked'
     fields.update({6: {'String': 'XYConfidence'}, 8: {'Bool': True}, 45: {'Bool': True},
                    7: dict(read('lm-blazepose-full-224')['Preset'])[7]})
+    if priority:
+        data['Name'] = 'BlazePose Good — Bilateral Correction'
+        data['Category'] = 'Body/Live'
+        fields[52] = {'Bool': True}
+        fields[53] = {'Bool': True}
+        write('priority-blazepose-good', data, fields)
+        return
     write('BlazePose Good', data, fields)
     for name, label in [('wholeframe-rtmpose-wholebody', 'RTMPose WholeBody'),
                         ('wholeframe-rtmw3d-wholeframe', 'RTMW3D'),
@@ -69,7 +82,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path)
     parser.add_argument('destination', type=Path)
+    parser.add_argument('--priority', action='store_true',
+                        help='Only write additional opt-in Landmark Priority variants')
     args = parser.parse_args()
     if args.source.resolve() == args.destination.resolve():
         parser.error('Stage outside the package and review before installing.')
-    generate(args.source, args.destination)
+    generate(args.source, args.destination, args.priority)
