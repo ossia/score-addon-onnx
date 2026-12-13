@@ -8,7 +8,7 @@
 #include <Onnx/helpers/PoseTracker.hpp>
 #include <Onnx/helpers/ROI.hpp>
 #include <Onnx/helpers/SkeletonFormats.hpp>
-#include <Onnx/helpers/TimedLandmarks.hpp>
+#include <Onnx/helpers/LandmarkPrediction.hpp>
 #include <OnnxModels/ModelLoader.hpp>
 #include <OnnxModels/Utils.hpp>
 #include <cmath>
@@ -684,6 +684,25 @@ public:
       bool value = false;
     } bilateral;
 
+    // Append only: old presets store absolute port indices.
+    struct : halp::enum_t<Onnx::Prediction::Mode, "Joint Loss">
+    {
+      halp_meta(description, "Fill short gaps in Prediction Geometry only. Enable to also reconstruct bracketed gaps in Temporal Geometry. Never feeds tracking or One Euro.");
+    } joint_loss;
+    struct : halp::hslider_f32<"Prediction Threshold", halp::range{0., 1., 0.}>
+    {
+      halp_meta(description, "Zero follows Min Confidence. Weaker or rejected points are not measurements.");
+    } prediction_threshold;
+    halp::hslider_f32<"Prediction Horizon (ms)", halp::range{0., 500., 100.}> prediction_horizon;
+    halp::hslider_f32<"Velocity Half-Life (ms)", halp::range{10., 500., 100.}> velocity_half_life;
+    halp::hslider_f32<"Regression History (ms)", halp::range{10., 300., 80.}> velocity_history;
+    halp::hslider_f32<"Recovery (ms)", halp::range{0., 200., 35.}> prediction_recovery;
+    struct : halp::toggle<"Preview Prediction">
+    {
+      halp_meta(description, "Mark predicted and held native joints. Does not change Geometry or Detection.");
+      bool value = false;
+    } preview_prediction;
+
   } inputs;
 
   struct
@@ -733,6 +752,9 @@ public:
     halp::val_port<"Frame Interval (ms)", float> frame_interval;
     halp::val_port<"Temporal Age (ms)", float> temporal_age;
     halp::val_port<"Temporal Time (s)", double> temporal_time;
+    halp::val_port<"Prediction Geometry", std::vector<float>> prediction_geometry;
+    halp::val_port<"Prediction Status", std::vector<float>> prediction_status;
+    halp::val_port<"Temporal Status", std::vector<float>> temporal_status;
   } outputs;
 
   // Inspector layout: group the controls into meaningful tabs.
@@ -835,6 +857,19 @@ public:
       halp::item<&ins::lookahead> lookahead;
     } smoothing_tab;
 
+    struct
+    {
+      halp_meta(name, "Prediction")
+      halp_meta(layout, halp::layouts::vbox)
+      halp::item<&ins::joint_loss> joint_loss;
+      halp::item<&ins::prediction_threshold> prediction_threshold;
+      halp::item<&ins::prediction_horizon> prediction_horizon;
+      halp::item<&ins::velocity_half_life> velocity_half_life;
+      halp::item<&ins::velocity_history> velocity_history;
+      halp::item<&ins::prediction_recovery> prediction_recovery;
+      halp::item<&ins::preview_prediction> preview_prediction;
+    } prediction_tab;
+
     // Preview: everything that only changes the "Out" image (what is drawn and
     // on what background). None of it touches the data outlets.
     struct
@@ -877,6 +912,10 @@ public:
 
 private:
   Onnx::Temporal::History<PoseKeypoint> m_temporal;
+  Onnx::Prediction::Bank m_predictions;
+  Onnx::Prediction::Settings predictionSettings() const;
+  void observeLandmarks(const DetectedPose&);
+  std::span<const Onnx::Skel::Bone> predictionEdges(size_t n) const;
   friend struct PoseDetectorReplay; // test harness: deterministic simulated arrivals
   void onFreshFrame(double arrival_seconds);
   void processFrame(double arrival_seconds);

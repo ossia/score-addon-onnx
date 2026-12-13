@@ -251,6 +251,7 @@ void PoseDetector::syncModel(
 void PoseDetector::resetTracking()
 {
   m_temporal.reset();
+  m_predictions.reset();
   if(const auto& m = m_landmark_models.model(); m && m->spike)
     m->spike->fresh = true;
   m_have_prev_roi = false;
@@ -546,20 +547,38 @@ void PoseDetector::operator()()
   onFreshFrame(time);
 }
 
+Onnx::Prediction::Settings PoseDetector::predictionSettings() const
+{
+  if(inputs.joint_loss.value == Onnx::Prediction::Mode::Off)
+    return {.horizon = 0.};
+  const float threshold = inputs.prediction_threshold.value;
+  return {inputs.joint_loss.value,
+          threshold > 0.f ? threshold : inputs.min_confidence.value,
+          .001 * std::clamp(double(inputs.prediction_horizon.value), 0., 500.),
+          .001 * std::clamp(double(inputs.velocity_half_life.value), 10., 500.),
+          .001 * std::clamp(double(inputs.velocity_history.value), 10., 300.),
+          .001 * std::clamp(double(inputs.prediction_recovery.value), 0., 200.)};
+}
+
 void PoseDetector::onFreshFrame(double time)
 try
 {
   outputs.temporal_geometry.value.clear();
+  outputs.temporal_status.value.clear();
+  outputs.prediction_geometry.value.clear();
+  outputs.prediction_status.value.clear();
   outputs.temporal_age.value = outputs.frame_interval.value = 0.f;
   outputs.temporal_time.value = -1.;
   m_arrival_seconds = time;
   processFrame(time);
   if(inputs.temporal_method.value != Onnx::Temporal::Method::Off)
   {
+    const auto cfg = predictionSettings();
     const double target = m_temporal.emit(
         std::clamp(double(inputs.lookahead.value), 0., 50.) * .001,
         inputs.smoothing_amount.value,
-        outputs.temporal_geometry.value);
+        outputs.temporal_geometry.value, cfg.horizon, cfg.threshold,
+        cfg.mode == Onnx::Prediction::Mode::Off ? nullptr : &outputs.temporal_status.value);
     outputs.temporal_time.value = target;
     if (target >= 0.)
       outputs.temporal_age.value = float((time - target) * 1000.);
@@ -568,13 +587,21 @@ try
 catch (const std::exception& e)
 {
   m_temporal.reset();
+  m_predictions.reset();
   outputs.temporal_geometry.value.clear();
+  outputs.temporal_status.value.clear();
+  outputs.prediction_geometry.value.clear();
+  outputs.prediction_status.value.clear();
   failures.failed(name(), inputs.model.file.filename, e.what());
 }
 catch (...)
 {
   m_temporal.reset();
+  m_predictions.reset();
   outputs.temporal_geometry.value.clear();
+  outputs.temporal_status.value.clear();
+  outputs.prediction_geometry.value.clear();
+  outputs.prediction_status.value.clear();
   failures.failed(name(), inputs.model.file.filename, "unknown error");
 }
 
@@ -635,6 +662,7 @@ void PoseDetector::processFrame(double time)
   if(!box_only && !have_landmark)
   {
     m_temporal.reset();
+    m_predictions.reset();
     return;
   }
 
@@ -667,8 +695,10 @@ void PoseDetector::processFrame(double time)
   if(box_only ? !det_ctx : (!ctx || (have_det && !det_ctx)))
   {
     m_temporal.reset();
+    m_predictions.reset();
     return;
   }
+  m_predictions.begin(time, predictionSettings());
   outputs.frame_interval.value = 1000.
                                  * m_temporal.begin(
                                      time,

@@ -215,6 +215,16 @@ void PoseDetector::smooth3D(DetectedPose& pose, bool weight_world_visibility)
   }
 }
 
+void PoseDetector::observeLandmarks(const DetectedPose& pose)
+{
+  m_temporal.add(pose.track_id, pose.keypoints, pose.world);
+  if(inputs.joint_loss.value != Onnx::Prediction::Mode::Off)
+    m_predictions.add(
+        pose.track_id, pose.keypoints, pose.world,
+        double(m_frame_w) / std::max(1, m_frame_h), predictionEdges(pose.keypoints.size()),
+        outputs.prediction_geometry.value, outputs.prediction_status.value);
+}
+
 void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold, bool weight_world_visibility)
 {
   if(inputs.joint_gate.value)
@@ -228,7 +238,7 @@ void PoseDetector::applySmoothing(DetectedPose& pose, bool conf_hold, bool weigh
         symmetryOf(m_landmark_role, inputs.bilateral.value));
   else
     m_joint_gate.reset();
-  m_temporal.add(pose.track_id, pose.keypoints, pose.world);
+  observeLandmarks(pose);
   m_lost_frames = 0; // we have a pose this frame
   if(!inputs.smoothing.value)
   {
@@ -988,7 +998,7 @@ void PoseDetector::emitInstances(PoseWorkflow draw, bool do_track)
           copy(pose.keypoints, tk.kpts);
           copy(pose.world, tk.gated_world);
         }
-        m_temporal.add(id, pose.keypoints, pose.world);
+        observeLandmarks(pose);
         if(!inputs.smoothing.value) break;
         const auto& shown = tk.display.points.empty() ? tk.kpts_smooth : tk.display.points;
         if(shown.size() == m_instances[i].keypoints.size())

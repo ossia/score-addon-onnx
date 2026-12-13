@@ -194,6 +194,13 @@ void applyPreset(
       case 51: in.peak_scale.value = f; break;
       case 52: in.landmark_priority.value = b; break;
       case 53: in.bilateral.value = b; break;
+      case 54: readEnum(in.joint_loss); break;
+      case 55: in.prediction_threshold.value = f; break;
+      case 56: in.prediction_horizon.value = f; break;
+      case 57: in.velocity_half_life.value = f; break;
+      case 58: in.velocity_history.value = f; break;
+      case 59: in.prediction_recovery.value = f; break;
+      case 60: in.preview_prediction.value = b; break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })
@@ -297,7 +304,7 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   std::string line;
   double ms = 0;
   int frames = 0;
-  QJsonArray frame_ms, temporal;
+  QJsonArray frame_ms, temporal, prediction;
   const auto pts_file = TestPaths::env("ONNX_TEST_POSE_BENCH_PTS");
   std::ifstream pts{pts_file};
   while(std::getline(in, line))
@@ -337,6 +344,15 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
         ms += t;
     }
     frames++;
+    if(node.inputs.joint_loss.value != Onnx::Prediction::Mode::Off)
+    {
+      QJsonArray data, status, delayed;
+      for(float v : node.outputs.prediction_geometry.value) data.append(v);
+      for(float v : node.outputs.prediction_status.value) status.append(v);
+      for(float v : node.outputs.temporal_status.value) delayed.append(v);
+      prediction.append(QJsonObject{{"frame", id}, {"geometry", data},
+                                    {"status", status}, {"temporal_status", delayed}});
+    }
     if (node.inputs.temporal_method.value != Onnx::Temporal::Method::Off)
     {
       QJsonArray data;
@@ -398,6 +414,7 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
   }
   QJsonObject doc;
   doc["results"] = results;
+  if(!prediction.empty()) doc["prediction"] = prediction;
   if (!temporal.empty())
     doc["temporal"] = temporal;
   doc["ms_per_frame"] = frames ? ms / frames : 0.;

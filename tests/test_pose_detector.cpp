@@ -2600,3 +2600,132 @@ TEST_CASE(
   }
   CHECK(k[7].x > k[10].x);
 }
+
+TEST_CASE("Prediction uses elapsed time and never learns its own estimates", "[pose][prediction]")
+{
+  using namespace Onnx::Prediction;
+  using S = Onnx::Temporal::Status;
+  using P = OnnxModels::PoseKeypoint;
+  Bank b;
+  Settings cfg{Mode::Velocity, .5, .1};
+  std::vector<float> geometry, status;
+  std::vector<P> p(1);
+  auto frame = [&](double t, int id, float x, float c) {
+    geometry.clear();
+    status.clear();
+    p[0] = {x, .5f, .25f, c};
+    b.begin(t, cfg);
+    b.add(id, p, p, 1.8, {}, geometry, status);
+    REQUIRE(geometry.size() == 11);
+    REQUIRE(status.size() == 7);
+    CHECK(geometry[0] == id);
+    CHECK(geometry[6] == c);
+    CHECK(geometry[10] == c);
+    CHECK(status[3] == status[5]);
+    CHECK(geometry[3] == geometry[7]);
+  };
+  frame(0., 1, .2f, 1.f);
+  frame(.021, 1, .221f, .5f);
+  frame(.031, 2, .9f, .2f);
+  CHECK(status[3] == float(S::Missing));
+  frame(.034, 1, .97f, .49f);
+  CHECK(status[3] == float(S::Predicted));
+  CHECK(std::abs(geometry[3] - .234f) < 1e-6f);
+  const float support = status[4];
+  frame(.089, 1, std::numeric_limits<float>::quiet_NaN(), 0.f);
+  CHECK(std::abs(geometry[3] - .289f) < 1e-6f);
+  CHECK(status[4] < support);
+  frame(.122, 1, .97f, .2f);
+  CHECK(status[3] == float(S::Missing));
+  CHECK(geometry[3] == 0.f);
+  frame(.128, 1, .76f, 1.f);
+  CHECK(geometry[3] == .76f);
+  frame(.128, 1, .22f, 0.f);
+  CHECK(status[3] == float(S::Missing));
+  frame(.2, 1, .26f, 1.f);
+  p.resize(2);
+  p[0].confidence = 0.f;
+  geometry.clear();
+  status.clear();
+  b.begin(.21, cfg);
+  b.add(1, p, {}, 1., {}, geometry, status);
+  CHECK(status[3] == float(S::Missing));
+  cfg.mode = Mode::Off;
+  b.begin(.22, cfg);
+  geometry.clear();
+  b.add(1, p, {}, 1., {}, geometry, status);
+  CHECK(geometry.empty());
+  CHECK_FALSE(b.current(1));
+}
+
+TEST_CASE("All predictors isolate screen depth and allocate nothing once warm", "[pose][prediction]")
+{
+  using namespace Onnx::Prediction;
+  using P = OnnxModels::PoseKeypoint;
+  for(int m = 1; m <= int(Mode::IMM); ++m)
+  {
+    CAPTURE(m);
+    Bank bank;
+    std::vector<P> p(478, {.31f, .6f, .1f, .8f});
+    std::vector<float> out, status;
+    auto step = [&](int i) {
+      out.clear();
+      status.clear();
+      bank.begin(i / 120., {Mode(m), .3});
+      p[9] = {.31f + i * .002f, .5f, 0.f, i % 6 > 3 ? .01f : .8f};
+      bank.add(3, p, p, 1.6, Onnx::Skel::coco17_bones, out, status);
+      p[9].z = i % 3 ? 1.f : -1.f;
+      bank.add(5, p, {}, 1.6, Onnx::Skel::coco17_bones, out, status);
+    };
+    for(int i = 0; i < 12; ++i) step(i);
+    AllocCounter::begin(1);
+    for(int i = 12; i < 36; ++i) step(i);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+    REQUIRE(bank.current(3));
+    REQUIRE(bank.current(5));
+    const auto& a = bank.current(3)->output[9];
+    const auto& b = bank.current(5)->output[9];
+    CHECK(a.status == (m == int(Mode::Hold) ? Onnx::Temporal::Status::Held : Onnx::Temporal::Status::Predicted));
+    CHECK(std::abs(a.p.x - b.p.x) < 1e-6);
+    CHECK(std::abs(a.p.y - b.p.y) < 1e-6);
+    CHECK(std::all_of(out.begin(), out.end(), Onnx::detail::finiteValue));
+  }
+}
+
+TEST_CASE("Delayed reconstruction requires a bracket and preserves evidence", "[pose][prediction]")
+{
+  using namespace Onnx::Temporal;
+  using P = OnnxModels::PoseKeypoint;
+  for(auto method : {Method::Linear, Method::Hermite, Method::KalmanRTS, Method::RobustPolynomial})
+  {
+    History<P> history;
+    std::vector<float> out, status;
+    std::vector<P> p(1);
+    for(int i = 0; i < 9; ++i)
+    {
+      const bool gap = i >= 5 && i <= 7;
+      p[0] = {gap ? .95f : .2f + .01f * i, .5f, .1f, gap ? .01f : 1.f};
+      history.begin(i / 120., method, 1920, 1080, true);
+      history.add(4, p, p);
+      if(i == 7)
+      {
+        history.emit(.017, .5, out, .1, .3, &status);
+        CHECK(status.at(3) == float(Status::Missing));
+      }
+    }
+    CHECK(history.emit(.025, .5, out, .1, .3, &status) == 5 / 120.);
+    REQUIRE(out.size() == 11);
+    CHECK(status.at(3) == float(Status::Reconstructed));
+    CHECK(status.at(4) == float(Status::Reconstructed));
+    CHECK(std::abs(out[3] - .25f) < .002f);
+    CHECK(std::abs(out[7] - .25f) < .002f);
+    CHECK(out[6] == .01f);
+    history.emit(.025, .5, out, .01, .3, &status);
+    CHECK(status[3] == float(Status::Missing));
+    AllocCounter::begin(1);
+    for(int j = 0; j < 30; ++j) history.emit(.025, .5, out, .1, .3, &status);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+  }
+}
