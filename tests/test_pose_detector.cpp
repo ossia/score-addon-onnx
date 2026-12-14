@@ -2913,11 +2913,18 @@ TEST_CASE("Pose image input overrides preserve packing and use tensor channel or
     }
   }
   for(auto invalid : {"", "1 2 3", "1 2 3 4 5 0", "1 2 3 -1 1 1", "1 2 3 4 5 6 7",
-                      "1 2 3 4 5 6abc", "1 2 nan 4 5 6", "1 2 3 4 5 inf"})
+                      "1 2 3 4 5 6abc", "1 2 nan 4 5 6", "1 2 3 4 5 inf", "1 2 3 4 5 1e",
+                      "1 2 3 4 5 +1", "1 2 3 4 5 1,5", "1 2 3 4 5 1e40", "1e-50 2 3 4 5 6",
+                      "1 2 -nan 4 5 6", "0x1 2 3 4 5 6"})
   {
     pixels.update(BGR_Custom, invalid);
     CHECK(pixels.apply(automatic) == automatic);
   }
+  CHECK(customNorm(NchwRgb, "-1 .5 1e-1 1 2.5e+0 6")
+        == normMeanStd(NchwRgb, {-1.f, .5f, .1f}, {1.f, 2.5f, 6.f}));
+  CHECK(customNorm(NchwRgb, "123.675 116.28 103.53 58.395 57.120003 57.375")
+        == normMeanStd(NchwRgb, {123.675f, 116.28f, 103.53f},
+                       {58.395f, 57.120003f, 57.375f}));
   CHECK(pixels.update(BGR_Custom, " 1  2 3 4 5 6 "));
   CHECK_FALSE(pixels.update(BGR_Custom, "1 2 3 4 5 6"));
   CHECK(pixels.update(Auto, {}));
