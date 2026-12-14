@@ -244,7 +244,10 @@ void applyPreset(
       case 63: in.search_delay.value = i; break;
       case 64: in.adaptive_refresh.value = b; break;
       case 65: in.focus_inference.value = b; break;
-      case 66: in.yolox_legacy.value = b; break;
+      case 66: readEnum(in.detector_input); break;
+      case 67: readEnum(in.landmark_input); break;
+      case 68: in.detector_stats.value = v.toString().toStdString(); break;
+      case 69: in.landmark_stats.value = v.toString().toStdString(); break;
       case 36:
         [f](auto& ports) {
           if constexpr(requires { ports.min_size; })
@@ -414,7 +417,10 @@ TEST_CASE("Pose Detector preset replay over an image set", "[.bench][pose]")
       // override from a previous pass when replaying the original preset.
       node.inputs.adaptive_refresh.value = false;
       node.inputs.focus_inference.value = false;
-      node.inputs.yolox_legacy.value = false;
+      node.inputs.detector_input.value = {};
+      node.inputs.landmark_input.value = {};
+      node.inputs.detector_stats.value = "0 0 0 1 1 1";
+      node.inputs.landmark_stats.value = "0 0 0 1 1 1";
       PresetFiles ignored;
       applyPreset(node, controls, root, ignored);
       OnnxModels::PoseDetectorReplay::reset(node);

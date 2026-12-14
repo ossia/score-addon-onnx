@@ -3,6 +3,7 @@
 #include <cctype>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Onnx
@@ -68,6 +69,11 @@ enum class ModelKind : uint8_t
                 // x1,y1,x2,y2, score (Wholebody34/40/49)
 };
 
+// Optional export contracts. Unspecified preserves the older, preset-driven
+// behavior. Raw YOLOX grids have the same shape for all three input ranges.
+enum class YoloxInput : uint8_t { Unspecified, BgrUnit, BgrRaw, RgbImageNet };
+enum class SimccScore : uint8_t { Unspecified, Peak, Logit };
+
 struct ModelRole
 {
   ModelKind kind = ModelKind::Unknown;
@@ -81,8 +87,42 @@ struct ModelRole
 
   bool cigpose = false; // cigpose_meta export: clipped resize + raw SimCC peaks
 
+  YoloxInput yolox_input{};
+  SimccScore simcc_score{};
+
   bool valid() const noexcept { return kind != ModelKind::Unknown; }
+
+  // An explicit model contract takes precedence over the scoring toggle.
+  constexpr bool peakScores(bool fallback) const noexcept
+  {
+    return cigpose || simcc_score == SimccScore::Peak
+           || (simcc_score == SimccScore::Unspecified && fallback);
+  }
 };
+
+// Read once on the model loader, never in the per-crop inference loop.
+inline void readPoseMetadata(ModelRole& role, const auto& get)
+{
+  if(role.kind == ModelKind::YoloxDetector)
+  {
+    const auto input = get("score.pose.yolox.input");
+    if(input == "bgr-unit")
+      role.yolox_input = YoloxInput::BgrUnit;
+    else if(input == "bgr-raw")
+      role.yolox_input = YoloxInput::BgrRaw;
+    else if(input == "rgb-imagenet")
+      role.yolox_input = YoloxInput::RgbImageNet;
+  }
+  else if(role.kind == ModelKind::SimccPose)
+  {
+    role.cigpose = !get("cigpose_meta").empty();
+    const auto score = get("score.pose.simcc.score");
+    if(score == "peak")
+      role.simcc_score = SimccScore::Peak;
+    else if(score == "logit")
+      role.simcc_score = SimccScore::Logit;
+  }
+}
 
 // Lightweight, dependency-free view of a model's I/O. Both PoseDetector (from
 // Onnx::ModelSpec) and the validation harness (from Ort directly) build one of

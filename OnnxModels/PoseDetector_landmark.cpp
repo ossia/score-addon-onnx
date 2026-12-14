@@ -287,7 +287,7 @@ void decodeLandmark(
     {
       Onnx::RTMPose::OutputFormat fmt;
       auto config = Onnx::RTMPose::detectConfig(outspan, &fmt);
-      config.peak_score = role.cigpose || peak_scores;
+      config.peak_score = role.peakScores(peak_scores);
       config.validate_peaks = validate;
       config.peak_scale = peak_scale;
       config.input_width = mw;
@@ -630,7 +630,7 @@ float PoseDetector::landmarkKeypoints(
 
   Onnx::FloatTensor t = fusedAffineTensor(
       spec.inputs[0], src, landmarkSampleAffine(role, M), mw, mh,
-      landmarkNorm(role), storage, Onnx::prof::WarpCrop, landmarkBorder(role));
+      m_landmark_input.apply(landmarkNorm(role)), storage, Onnx::prof::WarpCrop, landmarkBorder(role));
 
   Ort::Value outs[kMaxLandmarkOutputs]{
       Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr},
@@ -877,7 +877,7 @@ void PoseDetector::runLandmarkBatch(
   std::fill(
       m_batch_storage.begin() + static_cast<size_t>(N) * CHW, m_batch_storage.end(),
       0.f);
-  const NormSpec ns = landmarkNorm(role);
+  const NormSpec ns = m_landmark_input.apply(landmarkNorm(role));
   const uint8_t* border = landmarkBorder(role);
   for(int b = 0; b < N; ++b)
   {
@@ -894,7 +894,7 @@ void PoseDetector::runLandmarkBatch(
   // sampled, like finalizeTensor does for batch 1: a dynamic-H/W model would
   // otherwise get a negative element count and throw on every multi-person
   // frame.
-  const bool nhwc = ns.layout == Onnx::TensorLayout::NhwcRgb;
+  const bool nhwc = Onnx::interleaved(ns.layout);
   std::array<int64_t, 4> in_shape
       = nhwc ? std::array<int64_t, 4>{NB, mh, mw, 3}
              : std::array<int64_t, 4>{NB, 3, mh, mw};
@@ -1181,7 +1181,7 @@ void PoseDetector::runYOLOPose(const Onnx::ImageView& src, const Onnx::Affine& M
   static constexpr uint8_t letterbox_grey[3] = {114, 114, 114};
   auto t = fusedAffineTensor(
       spec.inputs[0], src, M, model_size, model_size,
-      normMeanStd(Onnx::TensorLayout::NchwRgb, {0.f, 0.f, 0.f}, {255.f, 255.f, 255.f}),
+      m_landmark_input.apply(normAB(Onnx::TensorLayout::NchwRgb, 1.f, 0.f)),
       storage, Onnx::prof::WarpDet, letterbox_grey);
 
   Ort::Value ins[1] = {std::move(t.value)};
@@ -1271,7 +1271,7 @@ void PoseDetector::runRTMO(const Onnx::ImageView& src)
     // RTMO: raw BGR, no normalization (like YOLOX).
     auto t = fusedLetterboxTensor(
         spec.inputs[0], src, model, model, /*center=*/false,
-        normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {1, 1, 1}), storage,
+        m_landmark_input.apply({Onnx::TensorLayout::NchwBgr}), storage,
         lb);
     input_value = std::move(t.value);
     std::swap(storage, t.storage);

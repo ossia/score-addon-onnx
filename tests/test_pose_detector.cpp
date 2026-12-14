@@ -2827,3 +2827,104 @@ TEST_CASE("Crowd motion follows identity and excludes holds and gaps", "[pose][c
   stats.update(people, 3.2, values);
   CHECK(values[5] == 0.f);
 }
+
+TEST_CASE("Pose export metadata is scoped to the matching decoder", "[onnx][pose]")
+{
+  using namespace Onnx;
+  auto read = [](ModelKind kind, std::string_view input, std::string_view score,
+                 std::string_view cigpose = {}) {
+    ModelRole role{kind};
+    readPoseMetadata(role, [&](std::string_view key) -> std::string_view {
+      if(key == "score.pose.yolox.input")
+        return input;
+      if(key == "score.pose.simcc.score")
+        return score;
+      if(key == "cigpose_meta")
+        return cigpose;
+      return {};
+    });
+    return role;
+  };
+  const auto grid = ModelKind::YoloxDetector;
+  const auto simcc = ModelKind::SimccPose;
+  CHECK(read(grid, "rgb-imagenet", {}).yolox_input == YoloxInput::RgbImageNet);
+  CHECK(read(grid, "bgr-unit", {}).yolox_input == YoloxInput::BgrUnit);
+  CHECK(read(grid, "bgr-raw", {}).yolox_input == YoloxInput::BgrRaw);
+  CHECK(read(simcc, {}, "peak").peakScores(false));
+  CHECK_FALSE(read(simcc, {}, "logit").peakScores(true));
+  CHECK(read(simcc, {}, "logit", "{}").peakScores(false));
+  CHECK_FALSE(read(grid, {}, "peak", "{}").peakScores(false));
+  CHECK(read(simcc, "rgb-imagenet", {}).yolox_input == YoloxInput::Unspecified);
+  CHECK(read(grid, {}, {}).yolox_input == YoloxInput::Unspecified);
+  CHECK(read(grid, "unknown", {}).yolox_input == YoloxInput::Unspecified);
+  for(bool toggle : {false, true})
+  {
+    CHECK(read(simcc, {}, {}).peakScores(toggle) == toggle);
+    CHECK(read(simcc, {}, "unknown").peakScores(toggle) == toggle);
+  }
+}
+
+TEST_CASE("Pose image input overrides preserve packing and use tensor channel order", "[pose][pixels]")
+{
+  using namespace OnnxModels;
+  using enum PixelInput;
+  using enum Onnx::TensorLayout;
+  PixelOverride pixels;
+  const NormSpec automatic = normMeanStd(NchwBgr, {3, 5, 7}, {1, 2, 4});
+  CHECK(pixels.apply(automatic) == automatic);
+  constexpr uint8_t rgba[]{10, 40, 90, 255, 20, 50, 100, 255};
+  const Onnx::ImageView image{rgba, 2, 1, 4, 8};
+  for(bool interleaved : {false, true})
+  {
+    for(auto mode : {RGB_0_1, RGB_0_255, RGB_Minus1_1, RGB_ImageNet, BGR_0_1,
+                     BGR_0_255, BGR_Minus1_1, BGR_ImageNet, RGB_Custom, BGR_Custom})
+    {
+      CAPTURE(interleaved, int(mode));
+      pixels.update(mode, "2 4 6 1 2 4");
+      const auto ns = pixels.apply({interleaved ? NhwcRgb : NchwRgb});
+      const bool bgr = (mode >= BGR_0_1 && mode <= BGR_ImageNet) || mode == BGR_Custom;
+      CHECK(Onnx::interleaved(ns.layout) == interleaved);
+      float crop[6]{}, box[6]{};
+      Onnx::sampleAffineToTensor(ns.layout, image, {1, 0, 0, 0, 1, 0}, 2, 1,
+                                 ns.mean.data(), ns.invstd.data(), crop);
+      Onnx::letterboxToTensor(ns.layout, image, 2, 1, false, 0, ns.mean.data(),
+                              ns.invstd.data(), box);
+      for(int x = 0; x < 2; ++x)
+        for(int c = 0; c < 3; ++c)
+        {
+          const int k = bgr ? 2 - c : c;
+          const int i = interleaved ? 3 * x + c : 2 * c + x;
+          const float p = rgba[4 * x + k];
+          float expected = p;
+          if(mode == RGB_0_1 || mode == BGR_0_1)
+            expected = p / 255.f;
+          if(mode == RGB_Minus1_1 || mode == BGR_Minus1_1)
+            expected = 2.f * p / 255.f - 1.f;
+          if(mode == RGB_ImageNet || mode == BGR_ImageNet)
+          {
+            constexpr float mean[]{.485f, .456f, .406f}, sd[]{.229f, .224f, .225f};
+            expected = (p / 255.f - mean[k]) / sd[k];
+          }
+          if(mode == RGB_Custom || mode == BGR_Custom)
+            expected = (p - 2 * (c + 1)) / (1 << c);
+          CHECK(std::abs(crop[i] - expected) < 1.e-5f);
+          CHECK(std::abs(box[i] - expected) < 1.e-5f);
+        }
+    }
+  }
+  for(auto invalid : {"", "1 2 3", "1 2 3 4 5 0", "1 2 3 -1 1 1", "1 2 3 4 5 6 7",
+                      "1 2 3 4 5 6abc", "1 2 nan 4 5 6", "1 2 3 4 5 inf"})
+  {
+    pixels.update(BGR_Custom, invalid);
+    CHECK(pixels.apply(automatic) == automatic);
+  }
+  CHECK(pixels.update(BGR_Custom, " 1  2 3 4 5 6 "));
+  CHECK_FALSE(pixels.update(BGR_Custom, "1 2 3 4 5 6"));
+  CHECK(pixels.update(Auto, {}));
+  CHECK(pixels.apply(automatic) == automatic);
+  AllocCounter::begin(1);
+  for(int i = 0; i < 64; ++i)
+    pixels.update(RGB_Custom, "123.675 116.28 103.53 58.395 57.12 57.375");
+  const auto allocated = AllocCounter::end();
+  CHECK(allocated == 0);
+}

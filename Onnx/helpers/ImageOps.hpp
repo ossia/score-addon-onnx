@@ -68,7 +68,13 @@ enum class TensorLayout
   NchwBgr,  // planar, B then G then R  (YOLOX / RTMDet / RTMO)
   NhwcRgb,  // interleaved RGB          (some PINTO / NHWC exports)
   NchwGray, // planar single channel    (luma; 1-channel input models)
+  NhwcBgr,  // interleaved BGR
 };
+
+constexpr bool interleaved(TensorLayout layout) noexcept
+{
+  return layout == TensorLayout::NhwcRgb || layout == TensorLayout::NhwcBgr;
+}
 
 // ---- defined in ImageOps.cpp (always compiled -O3) ----
 

@@ -64,8 +64,7 @@ static Onnx::ModelRole classifyModel(Onnx::OnnxRunContext& ctx)
   auto role = Onnx::classify(io);
   if(role.kind == Onnx::ModelKind::Unknown && probeOutputShapes(ctx, io))
     role = Onnx::classify(io);
-  role.cigpose = role.kind == Onnx::ModelKind::SimccPose
-                          && !ctx.metadataValue("cigpose_meta").empty();
+  Onnx::readPoseMetadata(role, [&](std::string_view key) { return ctx.metadataValue(key); });
   return role;
 }
 
@@ -512,10 +511,11 @@ void PoseDetector::runSpikePose(SpikePoseStream& s, const Onnx::ImageView& src, 
                              cw, ch, src.channels, src.rowBytes()};
   const float sx = float(cw) / side, sy = float(ch) / side;
   const Onnx::Affine sample{sx, 0.f, (sx - 1.f) * 0.5f, 0.f, sy, (sy - 1.f) * 0.5f};
-  constexpr float mean[]{123.675f, 116.28f, 103.53f};
-  constexpr float inv[]{1.f / 58.395f, 1.f / 57.12f, 1.f / 57.375f};
-  Onnx::sampleAffineToTensor(Onnx::TensorLayout::NchwRgb, crop, sample, side, side,
-                             mean, inv, s.in[0].GetTensorMutableData<float>());
+  const auto ns = m_landmark_input.apply(normMeanStd(
+      Onnx::TensorLayout::NchwRgb, {123.675f, 116.28f, 103.53f},
+      {58.395f, 57.12f, 57.375f}));
+  Onnx::sampleAffineToTensor(ns.layout, crop, sample, side, side, ns.mean.data(),
+                             ns.invstd.data(), s.in[0].GetTensorMutableData<float>());
   s.step(*ctx);
   const auto* data = s.out[0].GetTensorData<float>();
   m_kp_scratch.resize(s.joints);
@@ -685,7 +685,13 @@ void PoseDetector::processFrame(double time)
 
   ONNX_PROF_FRAME(); // counts only frames that actually process
 
-  if(wf != m_last_workflow || m_frame_w != in_tex.width || m_frame_h != in_tex.height
+  const bool det_changed = m_detector_input.update(
+      inputs.detector_input.value, inputs.detector_stats.value);
+  const bool lm_changed = m_landmark_input.update(
+      inputs.landmark_input.value, inputs.landmark_stats.value);
+  if(det_changed || lm_changed)
+    m_yolox_range = {};
+  if(det_changed || lm_changed || wf != m_last_workflow || m_frame_w != in_tex.width || m_frame_h != in_tex.height
      || m_was_multi != inputs.track_ids.value)
   {
     m_frame_w = in_tex.width;

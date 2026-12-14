@@ -104,12 +104,13 @@ inline void writeNorm(
     const float Y = 0.299f * R + 0.587f * G + 0.114f * B;
     out[idx] = (Y - m[0]) * is[0];
   }
-  else // NhwcRgb
+  else // interleaved RGB or BGR
   {
     float* d = out + 3 * idx;
-    d[0] = (R - m[0]) * is[0];
+    constexpr bool bgr = L == TensorLayout::NhwcBgr;
+    d[0] = ((bgr ? B : R) - m[0]) * is[0];
     d[1] = (G - m[1]) * is[1];
-    d[2] = (B - m[2]) * is[2];
+    d[2] = ((bgr ? R : B) - m[2]) * is[2];
   }
 }
 
@@ -282,6 +283,9 @@ void sampleAffineToTensor(
     case TensorLayout::NhwcRgb:
       detail::sampleAffineImpl<TensorLayout::NhwcRgb>(src, a, mw, mh, mean, invstd, out, b);
       break;
+    case TensorLayout::NhwcBgr:
+      detail::sampleAffineImpl<TensorLayout::NhwcBgr>(src, a, mw, mh, mean, invstd, out, b);
+      break;
     case TensorLayout::NchwGray:
       detail::sampleAffineImpl<TensorLayout::NchwGray>(src, a, mw, mh, mean, invstd, out, b);
       break;
@@ -301,6 +305,8 @@ LetterboxInfo letterboxToTensor(
       return detail::letterboxImpl<TensorLayout::NchwBgr>(src, mw, mh, center, pad, mean, invstd, out);
     case TensorLayout::NhwcRgb:
       return detail::letterboxImpl<TensorLayout::NhwcRgb>(src, mw, mh, center, pad, mean, invstd, out);
+    case TensorLayout::NhwcBgr:
+      return detail::letterboxImpl<TensorLayout::NhwcBgr>(src, mw, mh, center, pad, mean, invstd, out);
     case TensorLayout::NchwGray:
       return detail::letterboxImpl<TensorLayout::NchwGray>(src, mw, mh, center, pad, mean, invstd, out);
   }

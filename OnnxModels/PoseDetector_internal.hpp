@@ -366,26 +366,6 @@ inline Onnx::ROI::Rect instantHmrFrameRect(int W, int H, int mw, int mh) noexcep
       mh, kHmrCropExpand);
 }
 
-// Normalization + layout for the fused samplers: out = (channel - mean)*invstd.
-struct NormSpec
-{
-  Onnx::TensorLayout layout{Onnx::TensorLayout::NchwRgb};
-  std::array<float, 3> mean{0, 0, 0};
-  std::array<float, 3> invstd{1, 1, 1};
-};
-
-inline NormSpec normMeanStd(
-    Onnx::TensorLayout layout, std::array<float, 3> mean, std::array<float, 3> std)
-{
-  return {layout, mean, {1.f / std[0], 1.f / std[1], 1.f / std[2]}};
-}
-// out = (px/255)*a + b  <=>  (px - mean)/std  with std = 255/a, mean = -b*std.
-inline NormSpec normAB(Onnx::TensorLayout layout, float a, float b)
-{
-  const float s = 255.f / a;
-  return normMeanStd(layout, {-b * s, -b * s, -b * s}, {s, s, s});
-}
-
 // Finalize a packed float buffer into an Ort tensor (batch forced to 1). The
 // concrete (mw,mh) we just sampled into `storage` are used to resolve any
 // dynamic (-1) spatial/channel dims in the model's declared shape — otherwise
@@ -439,7 +419,7 @@ inline Onnx::FloatTensor fusedAffineTensor(
       ns.layout, src, M, mw, mh, ns.mean.data(), ns.invstd.data(),
       storage.data(), prof_bucket, border_rgb);
   return finalizeTensor(
-      port, storage, mw, mh, ns.layout == Onnx::TensorLayout::NhwcRgb);
+      port, storage, mw, mh, Onnx::interleaved(ns.layout));
 }
 
 // Fused: aspect-preserving letterbox + normalize into a reused buffer, finalize.
@@ -453,7 +433,7 @@ inline Onnx::FloatTensor fusedLetterboxTensor(
       ns.layout, src, mw, mh, center, pad, ns.mean.data(),
       ns.invstd.data(), storage.data());
   return finalizeTensor(
-      port, storage, mw, mh, ns.layout == Onnx::TensorLayout::NhwcRgb);
+      port, storage, mw, mh, Onnx::interleaved(ns.layout));
 }
 
 // An instance's size for Min Size: the square root of its keypoints' box area
