@@ -8,21 +8,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-# A partial .scp can leave settings from the previous preset active. Always
-# write the full control set, including empty file ports and disabled modes.
-DEFAULTS = {
-    30: 0, 31: '', 32: False, 33: 'OpenGL', 34: False, 35: 1, 36: 0., 37: 1.,
-    38: 'Off', 39: 0., 40: 'Confidence', 41: 1, 42: False, 43: False, 44: 'Auto',
-    45: False, 46: 6., 47: False, 48: 'Blank', 49: 0, 50: False, 51: 1.,
-    52: False, 53: False, 54: 'Off', 55: 0., 56: 100., 57: 100., 58: 80.,
-    59: 35., 60: False, 61: False, 62: 0., 63: 550, 64: False, 65: False, 66: False,
-}
-
-
-def typed(value):
-    tag = {bool: 'Bool', str: 'String', int: 'Int', float: 'Float'}[type(value)]
-    return {tag: value}
-
+from preset_inputs import complete, typed
 
 # Each tuple is a source, a visible model label and any model-specific controls.
 BLAZE = ('priority-blazepose-good', 'BlazePose 224', {46: 9.})
@@ -71,15 +57,12 @@ def generate(source, dest):
     staged = []
     for family, task, (base, model, settings), overrides in profiles():
         data = json.loads((source / (base + '.scp')).read_text())
-        fields = {i: typed(v) for i, v in DEFAULTS.items()}
-        fields.update((i, v) for i, v, *_ in data['Preset'])
+        fields = {i: v for i, v, *_ in data['Preset']}
         controls = {6: 'XYConfidence', 9: True, 30: 0, 45: True, 47: False,
                     **settings, **overrides}
         fields.update((i, typed(v)) for i, v in controls.items())
-        if sorted(fields) != list(range(1, 67)):
-            raise ValueError(f'Unexpected control layout: {base}')
         data.update(Name=f'{task} — {model}', Category=f'{family}/Performance',
-                    Preset=sorted(fields.items()))
+                    Preset=complete(fields))
         name = f'perform-{family}-{task}'.lower().replace(' ', '-')
         path = dest / (name + '.scp')
         path.write_text(json.dumps(data, ensure_ascii=False) + '\n')

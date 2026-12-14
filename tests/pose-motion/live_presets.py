@@ -4,13 +4,15 @@ import argparse
 import json
 from pathlib import Path
 
+from preset_inputs import complete
+
 
 def generate(source, dest, priority=False):
     def read(name):
         return json.loads((source / (name + '.scp')).read_text())
 
     def write(name, data, fields):
-        data['Preset'] = sorted(fields.items())
+        data['Preset'] = complete(fields)
         (dest / (name + '.scp')).write_text(json.dumps(data, ensure_ascii=False) + '\n')
 
     dest.mkdir(parents=True, exist_ok=True)

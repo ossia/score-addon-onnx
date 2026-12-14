@@ -4,7 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
-from performance_presets import DEFAULTS, check_host, typed
+from performance_presets import check_host
+from preset_inputs import complete, typed
 
 # slug, UI label, installed model preset, overrides. Flattened carries track ID
 # even for box-only detection. No single-person selection bias, hold or prediction.
@@ -25,14 +26,11 @@ def generate(source, dest):
     paths = []
     for key, name, base, overrides in PROFILES:
         data = json.loads((source / (base + '.scp')).read_text())
-        fields = {i: typed(value) for i, value in DEFAULTS.items()}
-        fields.update((i, v) for i, v, *_ in data['Preset'])
+        fields = {i: v for i, v, *_ in data['Preset']}
         settings = {6: 'Flattened', 11: True, 12: 16, 30: 0, 35: 1, 40: 'Confidence',
-                    42: False, 54: 'Off', 61: False, 64: False, 65: False, 66: False, **overrides}
+                    42: False, 54: 'Off', 61: False, 64: False, 65: False, **overrides}
         fields.update((i, typed(v)) for i, v in settings.items())
-        if sorted(fields) != list(range(1, 67)):
-            raise ValueError(f'Unexpected port layout: {base}')
-        data.update(Name=name, Category='Body/Crowd', Preset=sorted(fields.items()))
+        data.update(Name=name, Category='Body/Crowd', Preset=complete(fields))
         path = dest / ('crowd-' + key + '.scp')
         path.write_text(json.dumps(data, ensure_ascii=False) + '\n')
         paths.append(path)

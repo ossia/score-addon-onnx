@@ -4,6 +4,80 @@
 
 This guide covers the camera presets in the `pose-detector` package and the additional **Live**, **Performance** and **Crowd** profiles for this development build. The model files are separate from the add-on. If a name is missing, check the installed package and restart score after updating the plug-in. For experiment details see [measurements](../tests/pose-motion/PERFORMANCE.md), [inference controls](../tests/pose-motion/INFERENCE.md) and the [crowd trials](../tests/pose-motion/CROWDS.md).
 
+## Where to adjust a preset
+
+Expand the node in score's graph. These six tabs change presentation only: inlet
+indices, saved values and data outlets have not moved. A dimmed group needs a
+related setting first. For example, choose **Track IDs → Primary Subject: Lock**
+and enable **Track ROI** to use **Local Redetection**.
+
+| Tab | What to set |
+|---|---|
+| Models | Choose landmark and detector files. Leave Workflow on Auto unless you need a specific interpretation. Object detection holds the class filter, class names and tiling. Leave Decoder overrides at the preset values. |
+| Tracking | Set confidence and size thresholds, Max Instances, persistent IDs, primary selection and whole-subject loss behavior. Hold and memory are in frames, grace is in milliseconds. |
+| Crops | Reuse a region of interest, set the detection cadence, or recover a locked subject. Focus Inference can omit bystanders from the data. |
+| Motion | Reject improbable track or joint movement. Configure an optional appearance model (Re-ID) here. |
+| Timing | Smooth live Geometry, bridge gaps on Prediction Geometry, or allow lookahead on Temporal Geometry. Half-life applies to damped estimators; Fit window belongs to Regression. |
+| Output | Select the data layout, skeleton, preview drawing, and optional mesh model and space. Preview Primary Only affects drawing, not inference. |
+
+**What the model can tell us.** Auto reads input and output structure and specific
+export metadata. For instance, `cigpose_meta` already selects CIGPose cropping
+and peak scoring. A raw YOLOX grid does not specify color order or pixel scaling,
+and a pair of SimCC heads does not by itself specify how confidence was trained.
+For exporters, the optional score-specific ONNX string properties below take
+priority over the corresponding saved toggle. They are read once when loading
+the model, not while processing video. Unknown or absent values preserve the old
+behavior. The bundled presets do not need to be rewritten.
+
+| Raw model family | Custom metadata key | Supported values |
+|---|---|---|
+| YOLOX grid only | `score.pose.yolox.input` | `bgr-unit` (0–1), `bgr-raw` (0–255), `rgb-imagenet` (ImageNet normalization, pad 114) |
+| SimCC | `score.pose.simcc.score` | `peak` or `logit`; CIGPose always uses peaks. SimCC Peak Scale remains a separate calibration. |
+
+**Downloaded models do not require score tags.** The node first recognizes
+supported formats from the graph (tensor names, shapes, layouts and element
+types). ONNX `metadata_props` are optional key/value strings that the model
+exporter or packager can add. For example, Ultralytics `kpt_shape` helps decode
+multi-class poses. The two `score.pose.*` keys above are score conventions,
+not ONNX standards. No change to a downloaded file is required to use the
+manual controls. Recognition of a format does not imply support for arbitrary
+output encodings.
+
+### Importing a model with different pixel preprocessing
+
+In **Models**, each model file has its own selector. **Detector Input** affects
+Detection Model, including local searches and tiles. **Landmark Input** affects
+Landmark Model, including standalone detectors, single-stage RTMO, YOLO Pose,
+MoveNet and batched crops. Re-ID has its own preprocessing control.
+
+1. Start with **Auto**. It uses the existing family defaults, recognized metadata
+   and probes. A manual selection takes precedence over these. No special ONNX
+   tags or conversion are required. The selected model still needs a supported
+   input layout, element type and output decoder.
+2. Match the exporter's channel order (RGB or BGR) and range. `0_1` divides
+   by 255, `0_255` passes raw byte values as floats, `Minus1_1` divides by
+   127.5 and subtracts 1. Use raw values if the graph itself normalizes bytes.
+   `ImageNet` applies the usual per-color mean and standard deviation. For
+   raw-grid YOLOX, `RGB_ImageNet` also selects the legacy pad value of 114.
+3. For any other per-channel mean/std, choose `RGB_Custom` or `BGR_Custom`.
+   **Mean / Std** takes six space-separated numbers in **tensor channel order**:
+   three means then three positive divisors. The formula is `(byte - mean) / std`.
+   For example `104 117 123 1 1 1` in BGR subtracts 104 from blue, 117 from green
+   and 123 from red. For reference code using `(image / 255 - mean) / std`,
+   multiply **both** triples by 255. Incomplete or invalid entries fall back to
+   Auto. Changing these values does not change the model's crop or decoder.
+
+The pack explicitly sets all 69 controls, including **Detector Input** (66),
+**Landmark Input** (67), and the two **Mean / Std** fields (68–69). When
+replacing either file with a downloaded model, first reset the corresponding
+selector to **Auto** so it does not inherit the previous model’s transform.
+The word “Legacy” in older COCO profile names describes the YOLOX export;
+there is no separate legacy checkbox.
+
+The node still shows the overrides for untagged files. They are not universal
+quality switches. Neither the intended performer nor the acceptable prediction
+horizon, lookahead or smoothing can be inferred from weights.
+
 ## Pick a starting point
 
 Names are relative to the category shown. **Geometry** means the selected subject, not everyone in view.
@@ -26,7 +100,7 @@ Names are relative to the category shown. **Geometry** means the selected subjec
 
 ## Set up a mapping that survives the rehearsal
 
-1. Feed a live camera or a representative recording into **Pose Detector**. Start with a fresh process when comparing old presets. The host can keep controls omitted by an older preset, including **Adaptive Refresh**, **Focus Inference** and **YOLOX Legacy RGB**. Turn these off unless the profile requires them. Check both model file fields if changing between one- and two-stage pipelines.
+1. Feed a live camera or a representative recording into **Pose Detector**. Start with a fresh process when comparing old presets. The host can keep controls omitted by an older preset, including **Adaptive Refresh**, **Focus Inference** and preprocessing. Reset the two switches and use Auto unless the profile requires different values. Check both model file fields if changing between one- and two-stage pipelines.
 2. Start with the intended performer clearly visible. Show boxes and IDs. For a group, disable **Preview Primary Only** and **Focus Inference**. Walk out, return, cross another person and try the fastest movement you expect. If the *box* moves to someone else, fix selection or framing before adjusting joint smoothing.
 3. Choose an outlet and data format **before** saving mappings. Confirm the skeleton on the output, not just the model name. A WholeBody model may publish a remapped 17-joint body. If you need the full native layout, check Skeleton and the native output headers.
 4. Gate by presence and landmark confidence. On disappearance, choose what the patch should do: release a note, fade toward neutral, or briefly retain a continuous value. Never interpret an empty outlet or a zero-padded slot as a hand at the upper left.
@@ -137,7 +211,7 @@ All six Body/Crowd profiles have **Track IDs on, Detection Hold 0, Focus Inferen
 | Image-aligned pose with model depth | **Body/Live → RTMW3D — Target Lock** or **Body/Performance → RTMW3D — Focus Lock** | `XYZConfidence`: X/Y are screen coordinates. Do not treat mixed screen X/Y and model Z as a metric XYZ vector. |
 | Camera-relative skeleton, rig or mesh | **Body/3D Mesh → InstantHMR Skeleton 3D**, **Body Params**, **Mesh Light / Mesh / Mesh HD**, **Mesh Multi** | Select the required Body Model for mesh generation. Try Light first. MeshTriangles are triangle vertices, not joint indices. Camera estimates are not a calibrated stage coordinate system. |
 | Rectangles, not poses | **Detection (boxes) → Box Person Track**, **Box BHH**, **Box COCO All** | Class and box outputs are not skeletons. Use Box COCO All for object classes; select the desired class before counting. For persistent multi-person positions use Visitor Flow. |
-| Animals | **Animal → RTMPose Animal** or **ViTPose Animal** | For COCO variants leave **YOLOX Legacy RGB off**. Turning it on lost the dog fixture at the original threshold. Check supported species and joint order on your own footage. |
+| Animals | **Animal → RTMPose Animal** or **ViTPose Animal** | For COCO variants use **Detector Input → BGR_0_1**. RGB ImageNet lost the dog fixture at the original threshold. Check supported species and joint order on your own footage. |
 
 ## Output and timing reference
 

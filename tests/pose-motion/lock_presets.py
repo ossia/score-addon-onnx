@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
+from preset_inputs import complete
+
 
 MODELS = ('multiperson-rtmw-x', 'lm-rtmw3d-yolox-3d', 'multiperson-vitpose',
           'multiperson-cigpose-x', 'multiperson-cigpose-l-body', 'multiperson-cigpose-m',
@@ -18,13 +20,13 @@ def generate(source, dest):
         fields.update({27: {'Int': 90}, 40: {'String': 'Lock'}, 49: {'Int': 180},
                        61: {'Bool': True}, 62: {'Float': 0.25},
                        63: {'Int': 550 if model == 'lm-rtmw3d-yolox-3d' else 0},
-                       64: {'Bool': False}, 65: {'Bool': False}, 66: {'Bool': False}})
+                       64: {'Bool': False}, 65: {'Bool': False}})
         if model in ('multiperson-cigpose-m', 'multiperson-rtmpose'):
             fields[13] = {'Int': 3}
         if model == 'multiperson-rtmpose':
             fields[4] = {'Float': 0.1}
         preset['Name'] = preset['Name'].split(' —')[0] + ' — Target Lock'
-        preset['Preset'] = sorted(fields.items())
+        preset['Preset'] = complete(fields)
         (dest / f'lock-{model}.scp').write_text(json.dumps(preset, ensure_ascii=False) + '\n')
 
 

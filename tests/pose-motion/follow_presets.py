@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
+from preset_inputs import complete
+
 
 def variant(src, out, body):
     preset = json.loads(src.read_text())
@@ -14,7 +16,7 @@ def variant(src, out, body):
     if body:
         ports.update({10: {'Float': 0.72}, 25: {'Int': 1}})  # COCO-17
     preset['Name'] += ' — Follow'
-    preset['Preset'] = sorted(ports.items())
+    preset['Preset'] = complete(ports)
     (out / ('follow-' + src.name)).write_text(json.dumps(preset, ensure_ascii=False) + '\n')
 
 

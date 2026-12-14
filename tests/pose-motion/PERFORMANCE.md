@@ -1,6 +1,6 @@
 # Pose Detector performance profiles
 
-These are additional `.scp` files, not a change to the node or the old presets. They require the Lock and landmark prediction builds, plus the installed weights. Stage them **outside** the package. All 66 input values (63 at the original benchmark, plus the three [inference controls](INFERENCE.md)) are explicit so switching profiles on an existing node also clears stale models, output modes, prediction and lock settings. The generator can load them successively into one real score process, save each preset back to JSON and verify each control.
+These are additional `.scp` files, not a change to the node or the old presets. They require the Lock and landmark prediction builds, plus the installed weights. Stage them **outside** the package. All 69 input values (63 at the original benchmark, plus the six [inference and preprocessing controls](INFERENCE.md)) are explicit so switching profiles on an existing node also clears stale models, output modes, prediction and lock settings. The generator can load them successively into one real score process, save each preset back to JSON and verify each control.
 
 ## Which outlet?
 

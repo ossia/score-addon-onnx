@@ -1,10 +1,12 @@
 # Detector scheduling, one-performer inference and crop recovery
 
-Three controls appended after Search Delay (63). All are off by default. No outlet, enum or existing port moved. For old partial presets loaded onto a running node, **check these toggles**: score can leave omitted controls at the previous value. Use a fresh node for an old preset. The generators here write the three controls explicitly.
+Adaptive Refresh (64) and Focus Inference (65) default to Off. Detector Input
+(66), Landmark Input (67) and their custom mean/std fields (68–69) follow them.
+No ports present at the 3.9.0 release were moved.
 
 - **Adaptive Refresh (64, Tracking)**: with Track ROI, supported multi-instance Priority windows or fully occupied hand tracking can stretch the requested period by up to 2× (30 frames maximum). Requires at least eight stable updates, bounded elapsed time since the last global pass, and no forced refresh. A weak or moving Priority crop stops deferral. Hand crops must all have high confidence. Cadence 1 is never extended. Do not defer in Lock: even changing the phase of the detector on a quiet part of a clip can break the next inversion. Single-instance FaceMesh and BlazePose can instead retry the last successful network crop on alternate lost frames for up to 500 ms. A new inference must pass, otherwise normal redetection still runs on the same frame. No confidence boost, additional image copy, model or output delay. More attempted crops can cost time during occlusion.
 - **Focus Inference (65, Tracking)**: two-stage Track IDs + Track ROI + Lock. After acquisition, skip unlikely crops before top-K and landmark inference, retaining ambiguous neighbors. Exclusion is relative to the predicted primary center in pixels and is disabled after 350 ms without confirmation. The Lock selector still validates every accepted instance. On dynamic GPU batches sustained underuse (at most half capacity for 12 batches) lets padding shrink; buffers retain capacity. This changes the evidence available to the tracker and the secondary outputs, including Poses, even when Preview Primary Only was already on. Not a guarantee of one output. Do not enable for independent mappings of multiple performers.
-- **YOLOX Legacy RGB (66, Models)**: only raw YOLOX grids. Use the legacy RGB ImageNet mean/std and pad 114 in the existing fused sampler instead of the automatic BGR unit/raw range probe. That probe can see a confident wrong class. The bundled 416 COCO grid benefited for people; the dog fixture failed at the animal preset's original threshold. Do not enable indiscriminately. No change to the body-specific end-to-end YOLOX detector.
+- **Detector Input → RGB_ImageNet** (66) on raw YOLOX grids: Use the legacy RGB ImageNet mean/std and pad 114 in the existing fused sampler instead of the automatic BGR unit/raw range probe. That probe can see a confident wrong class. The bundled 416 COCO grid benefited for people; the dog fixture failed at the animal preset's original threshold. Do not enable indiscriminately. No change to the body-specific end-to-end YOLOX detector.
 
 ## Reproduce
 
@@ -47,4 +49,45 @@ On the 80-frame aerial excerpt, the new BlazePose retry variant increased positi
 
 In a repeated-frame scheduling check (simulated 120 Hz, 2×80 timed frames), ViTPose Follow and Peppa-Pig each evaluated 20 instead of 40 detector regions, with all 160 frames scored. Measured throughput was 215→241 and 342→357 FPS respectively. The hand fixture did not reduce detector work. These are favorable stable inputs, not representative of dancing.
 
-`--legacy "$W/legacy"` additionally stages copies of older profiles with explicit Off for **only** the missing ports 64–66. It does not fill earlier missing ports. Switching on one node from Legacy RGB to an old animal profile, or from Focus Lock to old Lock, was observed to retain the new toggle in score. The staged copies reset the controls in both tests. Back up local edits before using any replacement copies. No installed legacy presets were overwritten.
+To regenerate the whole bundled preset pack, run
+`python3 tests/pose-motion/preset_inputs.py "$P" "$W/complete"` using a separate
+output directory. `inference_presets.py --legacy` also calls this migration.
+It fills all missing controls from a fresh node (including six frames of hold),
+preserves explicit non-preprocessing controls and writes a per-file input recipe
+for each loaded network. The recipe table is for this package, not the runtime:
+unknown model files fail staging rather than silently acquiring a guessed mode.
+COCO person-only presets use RGB ImageNet, animal and all-class use BGR unit.
+These are measured task choices, not a claim about a universal YOLOX contract.
+Back up existing files before installation.
+
+
+## Model signatures and input overrides (workstation package, 50 ONNX files)
+
+Classified the graph-declared inputs and outputs via `Onnx::classify`, using
+`classifyReid` only for the appearance input. No filenames were passed to the
+classifier. 14/15 detectors, 23/23 landmarks, 11/11 single-stage and 1/1
+appearance models had recognizable signatures. Only the dynamic FaceBoxes
+export lacked discriminating output dimensions. ORT 1.27.1 CPU with full
+optimization resolved the shapes of all 50 at session creation. With graph
+optimizations disabled, a zero-image probe resolved FaceBoxes. This last
+configuration is not a full-package compatibility test (it also rejected an
+InstantHMR precision cast). Counts assume the intended model ports; Re-ID
+validation alone also matches some unrelated networks.
+
+32 files have no metadata. The other 18 comprise 8 Ultralytics pose exports
+(`kpt_shape`), 5 MediaPipe conversions (`input`), 3 CiGPose (`cigpose_meta`)
+and 2 DEIMv2 (`normalize`). Only the latter three groups carry explicit range,
+mean/std or normalization clues. This inventory measures available information,
+not universal parsing of free-form metadata. No file requires score tags.
+Matching a decoder does not establish semantic domain (animal ViTPose vs
+human 17-point heads), number of joints for dynamic SimCC outputs, or the
+correct normalization of an untagged grid.
+
+See [the preset guide](../../docs/PoseDetector-presets.md#importing-a-model-with-different-pixel-preprocessing)
+for inlets 66–69. Run `[pixels]` in the node test binary to check affine and
+letterbox tensor contents, invalid input and allocation behavior. In paired
+8-frame CPU replays on DanceTrack 0004, explicit RGB_ImageNet reproduced the
+old COCO detector (7 records); custom ImageNet values reproduced RTMW-X (14)
+and raw custom BGR reproduced RTMO (18). Deliberately changing the ranges
+changed the recorded poses. The aerial and crowd CUDA
+fixture comparisons used the original presets, not the overrides.
