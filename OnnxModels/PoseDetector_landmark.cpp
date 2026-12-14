@@ -136,7 +136,8 @@ void decodeLandmark(
     const Onnx::ModelRole& role, const Onnx::ModelSpec& spec,
     std::span<Ort::Value> outspan, int mw, int mh, float min_conf,
     std::vector<LandmarkKp>& kps, std::vector<LandmarkKp>* world = nullptr,
-    bool crop_padded = false, const HmrSink& hmr = {}, float* instance_score = nullptr)
+    bool crop_padded = false, const HmrSink& hmr = {}, float* instance_score = nullptr,
+    bool peak_scores = false, bool validate = false, float peak_scale = 1.f)
 {
   kps.clear();
   if(instance_score)
@@ -286,7 +287,9 @@ void decodeLandmark(
     {
       Onnx::RTMPose::OutputFormat fmt;
       auto config = Onnx::RTMPose::detectConfig(outspan, &fmt);
-      config.peak_score = role.cigpose;
+      config.peak_score = role.peakScores(peak_scores);
+      config.validate_peaks = validate;
+      config.peak_scale = peak_scale;
       config.input_width = mw;
       config.input_height = mh;
       std::optional<Onnx::RTMPose::PoseResult> r;
@@ -583,6 +586,14 @@ void decodeLandmark(
 }
 } // namespace
 
+// Inverse affine mapping identifies both whole-frame letterbox padding and
+// off-image regions in a rotated detector crop. Do not count them as evidence.
+static float mappedConfidence(float score, Onnx::Vec2 p, float w, float h, bool validate)
+{
+  if(validate && !(p.x >= 0.f && p.x < w && p.y >= 0.f && p.y < h)) return 0.f;
+  return score;
+}
+
 float PoseDetector::landmarkKeypoints(
     const Onnx::ModelRole& role, const Onnx::ImageView& src,
     const Onnx::Affine& M, std::vector<PoseKeypoint>& out,
@@ -594,6 +605,8 @@ float PoseDetector::landmarkKeypoints(
   m_trans_scratch.clear();
   m_params_scratch.clear();
   m_offset_scratch.clear();
+  ++m_crop_count;
+  ++m_batch_slots;
   auto& lctx = *this->ctx;
   const auto& spec = lctx.readModelSpec();
   if(spec.inputs.empty())
@@ -617,7 +630,7 @@ float PoseDetector::landmarkKeypoints(
 
   Onnx::FloatTensor t = fusedAffineTensor(
       spec.inputs[0], src, landmarkSampleAffine(role, M), mw, mh,
-      landmarkNorm(role), storage, Onnx::prof::WarpCrop, landmarkBorder(role));
+      m_landmark_input.apply(landmarkNorm(role)), storage, Onnx::prof::WarpCrop, landmarkBorder(role));
 
   Ort::Value outs[kMaxLandmarkOutputs]{
       Ort::Value{nullptr}, Ort::Value{nullptr}, Ort::Value{nullptr},
@@ -671,7 +684,7 @@ float PoseDetector::landmarkKeypoints(
       role, spec, outspan, mw, mh, static_cast<float>(inputs.min_confidence),
       kps, out_world ? &wkps : nullptr, crop_padded,
       HmrSink{&m_hmr_out, &m_trans_scratch, &m_params_scratch, &m_offset_scratch},
-      &instance_score);
+      &instance_score, inputs.simcc_peaks.value, inputs.validate_simcc.value, inputs.peak_scale.value);
 
   std::swap(storage, t.storage);
 
@@ -681,6 +694,7 @@ float PoseDetector::landmarkKeypoints(
   // A model with no per-joint confidence (InstantHMR: 1 = usable, 0 = not)
   // takes its instance's detector score, and reports it as the mean.
   const bool score_conf = role.kind == Onnx::ModelKind::InstantHmr;
+  const bool validate = inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose;
   const float cs = std::clamp(det_score, 0.f, 1.f);
 
   // Map model-pixel keypoints back through M -> image-normalized [0,1].
@@ -690,7 +704,7 @@ float PoseDetector::landmarkKeypoints(
   for(const auto& k : kps)
   {
     const Onnx::Vec2 p = Onnx::ROI::applyAffine(M, k.x, k.y);
-    const float c = score_conf ? k.conf * cs : k.conf;
+    const float c = mappedConfidence(score_conf ? k.conf * cs : k.conf, p, iw, ih, validate);
     out.push_back({p.x / iw, p.y / ih, k.z, c});
     sum_conf += c;
   }
@@ -703,7 +717,7 @@ float PoseDetector::landmarkKeypoints(
   }
   if(out_world && role.kind == Onnx::ModelKind::BlazePoseLandmark)
     projectBlazeWorld(*out_world, M);
-  if(score_conf)
+  if(score_conf || (validate && crop_padded))
     return sum_conf > 0.f ? cs : -1.f; // every joint unusable: no pose
   // A model's own instance score (BlazePose's pose presence) over the joints'.
   if(instance_score >= 0.f)
@@ -755,14 +769,29 @@ void PoseDetector::runLandmarkBatch(
   // On a GPU provider every change of the batch size re-plans the whole
   // graph (even back to a size seen before), so a changing person count would
   // stall the node. There the batch is padded to the largest count seen so far
-  // (grow-only, at most Max Instances). On the CPU the cost is per crop: no
+  // (normally grow-only, at most Max Instances). On the CPU the cost is per crop: no
   // padding.
   const bool pad = m_landmark_pad_batch && dynamic && !m_landmark_no_batch;
   if(pad)
+  {
+    // A transient crowd must not pad the GPU batch forever. Shrink only
+    // after sustained underuse to avoid shape churn during brief occlusions.
+    if(m_was_focused && N * 2 <= m_landmark_batch_cap)
+    {
+      if(++m_spare_frames >= 12)
+      {
+        m_landmark_batch_cap = N;
+        m_spare_frames = 0;
+      }
+    }
+    else
+      m_spare_frames = 0;
     m_landmark_batch_cap = std::clamp(std::max(m_landmark_batch_cap, N), 1, 16);
+  }
   const int NB = pad ? std::max(N, m_landmark_batch_cap) : N;
   const bool can_batch
       = NB >= 2 && !m_landmark_no_batch && (dynamic || batch_dim >= N);
+
   const float iw = src.w, ih = src.h;
 
   // Detector score per ROI (the caller fills m_roi_scores in parallel with
@@ -771,6 +800,7 @@ void PoseDetector::runLandmarkBatch(
     return i < m_roi_scores.size() ? std::clamp(m_roi_scores[i], 0.f, 1.f) : 1.f;
   };
   const bool score_conf = role.kind == Onnx::ModelKind::InstantHmr;
+  const bool validate = inputs.validate_simcc.value && role.kind == Onnx::ModelKind::SimccPose;
 
   // Same mapping as landmarkKeypoints (keep the two in step).
   auto pushFromKps = [&](const std::vector<LandmarkKp>& kps,
@@ -785,11 +815,11 @@ void PoseDetector::runLandmarkBatch(
     for(const auto& k : kps)
     {
       const Onnx::Vec2 p = Onnx::ROI::applyAffine(M, k.x, k.y);
-      const float c = score_conf ? k.conf * det_score : k.conf;
+      const float c = mappedConfidence(score_conf ? k.conf * det_score : k.conf, p, iw, ih, validate);
       pose.keypoints.push_back({p.x / iw, p.y / ih, k.z, c});
       sum += c;
     }
-    if(score_conf && sum <= 0.f)
+    if((score_conf || validate) && sum <= 0.f)
       return; // every joint unusable: no pose
     // No pixel scaling or translation for metric coordinates.
     pose.world.reserve(wkps.size());
@@ -801,7 +831,7 @@ void PoseDetector::runLandmarkBatch(
     pose.translation = m_trans_scratch;
     pose.body_params = m_params_scratch;
     pose.rig_offset = m_offset_scratch;
-    pose.mean_confidence = score_conf               ? det_score
+    pose.mean_confidence = (score_conf || validate) ? det_score
                            : instance_score >= 0.f ? instance_score
                                                    : sum / pose.keypoints.size();
     m_instances.push_back(std::move(pose));
@@ -837,6 +867,8 @@ void PoseDetector::runLandmarkBatch(
     return;
   }
 
+  m_crop_count += N;
+  m_batch_slots += NB;
   // --- Batched: pack N crops into one [N,C,H,W] input buffer. ---
   const int CHW = 3 * mw * mh;
   m_batch_storage.resize(
@@ -845,7 +877,7 @@ void PoseDetector::runLandmarkBatch(
   std::fill(
       m_batch_storage.begin() + static_cast<size_t>(N) * CHW, m_batch_storage.end(),
       0.f);
-  const NormSpec ns = landmarkNorm(role);
+  const NormSpec ns = m_landmark_input.apply(landmarkNorm(role));
   const uint8_t* border = landmarkBorder(role);
   for(int b = 0; b < N; ++b)
   {
@@ -862,7 +894,7 @@ void PoseDetector::runLandmarkBatch(
   // sampled, like finalizeTensor does for batch 1: a dynamic-H/W model would
   // otherwise get a negative element count and throw on every multi-person
   // frame.
-  const bool nhwc = ns.layout == Onnx::TensorLayout::NhwcRgb;
+  const bool nhwc = Onnx::interleaved(ns.layout);
   std::array<int64_t, 4> in_shape
       = nhwc ? std::array<int64_t, 4>{NB, mh, mw, 3}
              : std::array<int64_t, 4>{NB, 3, mh, mw};
@@ -1038,7 +1070,7 @@ void PoseDetector::runLandmarkBatch(
         static_cast<float>(inputs.min_confidence), kps, &wkps,
         /*crop_padded=*/true,
         HmrSink{&m_hmr_out, &m_trans_scratch, &m_params_scratch, &m_offset_scratch},
-        &instance_score);
+        &instance_score, inputs.simcc_peaks.value, inputs.validate_simcc.value, inputs.peak_scale.value);
     pushFromKps(
         kps, wkps, Onnx::ROI::rectToAffine(rois[b], mw, mh), roiScore(b),
         instance_score, static_cast<int>(b));
@@ -1149,7 +1181,7 @@ void PoseDetector::runYOLOPose(const Onnx::ImageView& src, const Onnx::Affine& M
   static constexpr uint8_t letterbox_grey[3] = {114, 114, 114};
   auto t = fusedAffineTensor(
       spec.inputs[0], src, M, model_size, model_size,
-      normMeanStd(Onnx::TensorLayout::NchwRgb, {0.f, 0.f, 0.f}, {255.f, 255.f, 255.f}),
+      m_landmark_input.apply(normAB(Onnx::TensorLayout::NchwRgb, 1.f, 0.f)),
       storage, Onnx::prof::WarpDet, letterbox_grey);
 
   Ort::Value ins[1] = {std::move(t.value)};
@@ -1239,7 +1271,7 @@ void PoseDetector::runRTMO(const Onnx::ImageView& src)
     // RTMO: raw BGR, no normalization (like YOLOX).
     auto t = fusedLetterboxTensor(
         spec.inputs[0], src, model, model, /*center=*/false,
-        normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {1, 1, 1}), storage,
+        m_landmark_input.apply({Onnx::TensorLayout::NchwBgr}), storage,
         lb);
     input_value = std::move(t.value);
     std::swap(storage, t.storage);
@@ -1289,41 +1321,70 @@ void PoseDetector::runRTMO(const Onnx::ImageView& src)
     return;
   }
 
-  // Multi-instance: RTMO is NMS-free and returns every person already.
+  // Postprocessed exports can still return multiple boxes for one skeleton.
   if(inputs.track_ids.value)
   {
     const float iw = src.w, ih = src.h;
     const float thr = std::max(0.3f, static_cast<float>(inputs.min_confidence));
-    const int max_inst = std::clamp(
-        static_cast<int>(
-            inputs.max_instances.value),
-        1, 16);
-    auto& sel = m_box_sel; // reused member: no per-frame allocation
+    const int max_inst = instanceBudget(PoseWorkflow::YOLOPose, inputs.max_instances.value);
+    auto& sel = m_box_sel;
     sel.clear();
     sel.reserve(N);
     for(int i = 0; i < N; ++i)
-      if(dets[i * 5 + 4] > thr)
-        sel.push_back({dets[i * 5 + 4], i});
-    if(static_cast<int>(sel.size()) > max_inst)
-      std::partial_sort(
-          sel.begin(), sel.begin() + max_inst, sel.end(),
-          [](const auto& a, const auto& b) { return a.first > b.first; });
-    const int ns = std::min(static_cast<int>(sel.size()), max_inst);
-    m_instances.clear();
+    {
+      const float* d = dets + size_t(i) * 5;
+      if(finitef(d[4]) && d[4] > thr)
+        sel.emplace_back(d[4], i);
+    }
+    std::sort(sel.begin(), sel.end(), [](const auto& a, const auto& b) {
+      return a.first != b.first ? a.first > b.first : a.second < b.second;
+    });
+    // Compact the indices in place, before applying the published slot cap.
+    int ns = 0;
+    for(size_t i = 0; i < sel.size(); ++i)
+    {
+      const auto [score, idx] = sel[i];
+      const float* d = dets + size_t(idx) * 5;
+      const float* joints = kpt + size_t(idx) * K * 3;
+      bool duplicate = false;
+      for(int j = 0; j < ns; ++j)
+      {
+        const auto prev = size_t(sel[j].second);
+        if(K == 17 && rtmoDuplicate(d, joints, dets + prev * 5, kpt + prev * K * 3))
+        {
+          duplicate = true;
+          break;
+        }
+      }
+      if(!duplicate)
+      {
+        sel[ns++] = {score, idx};
+        if(ns == max_inst)
+          break;
+      }
+    }
+    m_instances.resize(ns);
     for(int si = 0; si < ns; ++si)
     {
       const int idx = sel[si].second;
-      DetectedPose dp;
-      dp.keypoints.reserve(K);
+      const float* d = dets + size_t(idx) * 5;
+      // Reuse the nested joint buffer without retaining a previous track's
+      // ID, remapped layout or optional world/mesh data.
+      auto& dp = m_instances[si];
+      auto keypoints = std::move(dp.keypoints);
+      dp = {};
+      dp.keypoints = std::move(keypoints);
+      if(validRtmoBox(d))
+        dp.box = {(d[0] - lb.pad_x) / (lb.scale * iw), (d[1] - lb.pad_y) / (lb.scale * ih),
+                  (d[2] - d[0]) / (lb.scale * iw), (d[3] - d[1]) / (lb.scale * ih)};
+      dp.keypoints.resize(K);
       for(int k = 0; k < K; ++k)
       {
         const float* p = kpt + (static_cast<size_t>(idx) * K + k) * 3;
-        dp.keypoints.push_back(
-            {((p[0] - lb.pad_x) / lb.scale) / iw,
-             ((p[1] - lb.pad_y) / lb.scale) / ih, 0.0f, p[2]});
+        dp.keypoints[k] = {((p[0] - lb.pad_x) / lb.scale) / iw,
+                           ((p[1] - lb.pad_y) / lb.scale) / ih, 0.0f, p[2]};
       }
       dp.mean_confidence = sel[si].first;
-      m_instances.push_back(std::move(dp));
     }
     if(m_instances.empty())
     {

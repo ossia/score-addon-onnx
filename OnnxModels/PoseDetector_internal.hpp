@@ -48,6 +48,42 @@ inline bool finitef(float v) noexcept
   return !ossia::safe_isnan(v) && !ossia::safe_isinf(v);
 }
 
+inline bool validRtmoBox(const float* d) noexcept
+{
+  return finitef(d[0]) && finitef(d[1]) && finitef(d[2]) && finitef(d[3])
+         && d[2] > d[0] && d[3] > d[1];
+}
+
+// Compare homologous joints in *model pixels*, not aspect-distorted output
+// coordinates. A shared box alone is not evidence of a shared skeleton.
+inline bool rtmoDuplicate(
+    const float* a, const float* ka, const float* b, const float* kb) noexcept
+{
+  if(!validRtmoBox(a) || !validRtmoBox(b))
+    return false;
+  const float w = std::min(a[2], b[2]) - std::max(a[0], b[0]);
+  const float h = std::min(a[3], b[3]) - std::max(a[1], b[1]);
+  const float area = std::min((a[2]-a[0]) * (a[3]-a[1]), (b[2]-b[0]) * (b[3]-b[1]));
+  if(!(w > 0.f && h > 0.f && area > 0.f && w*h > .4f * area))
+    return false;
+  // At least 60% of shared confident COCO joints within 10% of the
+  // smaller box's geometric mean side. Face points alone never win.
+  int common = 0, close = 0, body = 0;
+  for(int i = 0; i < 17; ++i, ka += 3, kb += 3)
+  {
+    if(!(ka[2] > .3f && kb[2] > .3f) || !finitef(ka[2]) || !finitef(kb[2]))
+      continue;
+    ++common;
+    const float dx = ka[0] - kb[0], dy = ka[1] - kb[1];
+    if(dx*dx + dy*dy < .01f * area)
+    {
+      ++close;
+      body += i >= 5;
+    }
+  }
+  return body >= 3 && close >= 5 && 5 * close >= 3 * common;
+}
+
 // MediaPipe WorldLandmarkProjectionCalculator: the world head is hip-centred
 // and metric, but its x/y axes follow the landmark crop. Rotate them into
 // camera-image axes without applying the crop translation or pixel scale.
@@ -330,26 +366,6 @@ inline Onnx::ROI::Rect instantHmrFrameRect(int W, int H, int mw, int mh) noexcep
       mh, kHmrCropExpand);
 }
 
-// Normalization + layout for the fused samplers: out = (channel - mean)*invstd.
-struct NormSpec
-{
-  Onnx::TensorLayout layout{Onnx::TensorLayout::NchwRgb};
-  std::array<float, 3> mean{0, 0, 0};
-  std::array<float, 3> invstd{1, 1, 1};
-};
-
-inline NormSpec normMeanStd(
-    Onnx::TensorLayout layout, std::array<float, 3> mean, std::array<float, 3> std)
-{
-  return {layout, mean, {1.f / std[0], 1.f / std[1], 1.f / std[2]}};
-}
-// out = (px/255)*a + b  <=>  (px - mean)/std  with std = 255/a, mean = -b*std.
-inline NormSpec normAB(Onnx::TensorLayout layout, float a, float b)
-{
-  const float s = 255.f / a;
-  return normMeanStd(layout, {-b * s, -b * s, -b * s}, {s, s, s});
-}
-
 // Finalize a packed float buffer into an Ort tensor (batch forced to 1). The
 // concrete (mw,mh) we just sampled into `storage` are used to resolve any
 // dynamic (-1) spatial/channel dims in the model's declared shape — otherwise
@@ -403,21 +419,21 @@ inline Onnx::FloatTensor fusedAffineTensor(
       ns.layout, src, M, mw, mh, ns.mean.data(), ns.invstd.data(),
       storage.data(), prof_bucket, border_rgb);
   return finalizeTensor(
-      port, storage, mw, mh, ns.layout == Onnx::TensorLayout::NhwcRgb);
+      port, storage, mw, mh, Onnx::interleaved(ns.layout));
 }
 
 // Fused: aspect-preserving letterbox + normalize into a reused buffer, finalize.
 inline Onnx::FloatTensor fusedLetterboxTensor(
     const Onnx::ModelSpec::Port& port, const Onnx::ImageView& src, int mw, int mh,
     bool center, const NormSpec& ns, boost::container::vector<float>& storage,
-    Onnx::LetterboxInfo& lb_out)
+    Onnx::LetterboxInfo& lb_out, uint8_t pad = 0)
 {
   storage.resize(static_cast<size_t>(3) * mw * mh, boost::container::default_init);
   lb_out = Onnx::letterboxToTensor(
-      ns.layout, src, mw, mh, center, /*pad=*/0, ns.mean.data(),
+      ns.layout, src, mw, mh, center, pad, ns.mean.data(),
       ns.invstd.data(), storage.data());
   return finalizeTensor(
-      port, storage, mw, mh, ns.layout == Onnx::TensorLayout::NhwcRgb);
+      port, storage, mw, mh, Onnx::interleaved(ns.layout));
 }
 
 // An instance's size for Min Size: the square root of its keypoints' box area
@@ -436,6 +452,74 @@ inline float poseSize(const DetectedPose& p, int W, int H)
     y1 = std::max(y1, k.y);
   }
   return std::sqrt((x1 - x0) * W * (y1 - y0) * H) / H;
+}
+
+// Selection operates on published tracks, never on detector candidates. A missing
+// pinned ID blanks just the primary ports, not the remaining tracks or tracker.
+inline int selectPrimary(
+    std::span<const DetectedPose> poses, PrimarySelection mode, int pinned, int last)
+{
+  int winner = -1, previous = -1;
+  float best = -1.f, retained = 0.f;
+  for(int i = 0; i < int(poses.size()); ++i)
+  {
+    const auto& p = poses[i];
+    if(mode == PrimarySelection::TrackID)
+    {
+      if(p.track_id == pinned)
+        return i;
+      continue;
+    }
+    const float value = mode == PrimarySelection::Confidence
+                            ? p.mean_confidence : p.box.w * p.box.h;
+    if(value > best)
+    {
+      best = value;
+      winner = i;
+    }
+    if(p.track_id == last && last >= 0)
+    {
+      previous = i;
+      retained = value;
+    }
+  }
+  if(mode == PrimarySelection::Follow && previous >= 0 && retained * 2.f >= best)
+    return previous;
+  return winner;
+}
+
+// Do not promote a large box unless a meaningful portion is occupied by
+// observed landmarks. Box-only detection has no landmark evidence to test.
+inline bool supportsChallenge(const DetectedPose& pose)
+{
+  if (pose.keypoints.empty())
+    return true;
+  float x0 = 1.f, y0 = 1.f, x1 = 0.f, y1 = 0.f;
+  int count = 0;
+  for (const auto& p : pose.keypoints)
+  {
+    if (!(p.confidence >= .15f))
+      continue;
+    ++count;
+    x0 = std::min(x0, p.x);
+    x1 = std::max(x1, p.x);
+    y0 = std::min(y0, p.y);
+    y1 = std::max(y1, p.y);
+  }
+  return count >= 5
+         && std::max(x1 - x0, y1 - y0)
+                > .3f * std::max(pose.box.w, pose.box.h);
+}
+
+// Top-down regressors can return a plausible pose even on an empty crop. They
+// need a bounded interval between detector checks, unlike a presence-gated
+// MediaPipe graph. Keep InstantHMR upright: its camera conditioning assumes it.
+inline bool topDownFeedback(const Onnx::ModelRole& role)
+{
+  using K = Onnx::ModelKind;
+  return role.kind == K::HeatmapPose || role.kind == K::SimccPose
+         || role.kind == K::MobileFaceNet || role.kind == K::XyScoreLandmark
+         || role.kind == K::InstantHmr;
 }
 
 // A tracking ROI must be finite, non-tiny, and centered inside the frame.
@@ -476,6 +560,225 @@ inline float roiOverlap(const Onnx::ROI::Rect& a, const Onnx::ROI::Rect& b)
   const float uni = 4.f * (ha.x * ha.y + hb.x * hb.y) - inter;
   return uni > 0.f ? inter / uni : 0.f;
 }
+// Keep detector framing (including its model-specific margin and forehead or
+// palm offset). Landmarks supply displacement relative to that initial frame,
+// not a new bbox on each iteration. Raw, native points only: a remap or extra
+// display smoothing must not affect the next inference.
+inline bool followLandmarks(
+    LandmarkWindow& window,
+    const Onnx::ModelRole& role,
+    std::span<const PoseKeypoint> points,
+    int w,
+    int h,
+    bool fresh,
+    CropOrientation orientation,
+    bool priority = false)
+{
+  auto& r = window.rect;
+  const bool human = role.domain == Onnx::ModelDomain::Body
+                     && (points.size() == 17 || points.size() == 133);
+  if(human)
+    points = points.first(17);
+  auto valid = [priority](const PoseKeypoint& k)
+  {
+    return finitef(k.x) && finitef(k.y) && finitef(k.confidence)
+           && k.confidence >= (priority ? .13f : .2f);
+  };
+  float x = 0.f, y = 0.f;
+  int n = 0;
+  for(size_t i = 0; i < points.size(); ++i)
+  {
+    // Shoulders and hips, not swinging extremities or whole-body detail.
+    if(human && i != 5 && i != 6 && i != 11 && i != 12)
+      continue;
+    const auto& k = points[i];
+    if(!valid(k))
+      continue;
+    x += k.x * w;
+    y += k.y * h;
+    ++n;
+  }
+  if (priority)
+  {
+    // Test the native landmarks, not a detector-derived instance score.
+    // Arm/leg extensions may leave the crop; require a supported core.
+    int inside = 0;
+    for (const auto& k : points)
+      if (valid(k) && std::abs(k.x * w - r.cx) <= .55f * r.w
+          && std::abs(k.y * h - r.cy) <= .55f * r.h)
+        ++inside;
+    window.quality = float(inside) / std::max(1, int(points.size()));
+    if (window.quality < .28f)
+      return false;
+  }
+  // An incomplete torso shifts its centroid by half a torso. Keep the last
+  // verified framing rather than chase the subset or drop a well-supported pose.
+  if (priority && human && !fresh && n < 4 && window.quality >= .45f)
+    return true;
+  if (n < (human ? (priority ? 2 : 4) : 5))
+    return false;
+  x /= n;
+  y /= n;
+  if(fresh)
+    window.offset = {r.cx - x, r.cy - y};
+  else
+  {
+    x += window.offset.x;
+    y += window.offset.y;
+    const float d = std::hypot(x - r.cx, y - r.cy);
+    if(d > .3f * std::max(r.w, r.h))
+      return false;
+    if(d > .015f * std::max(r.w, r.h))
+    {
+      r.cx = x;
+      r.cy = y;
+    }
+  }
+  if (human && n == 4 && orientation == CropOrientation::Auto)
+  {
+    // Flip upside-down bodies without exchanging the long/short axes or
+    // chasing ordinary torso lean. Keep orientation near horizontal.
+    const float dy = (points[5].y + points[6].y - points[11].y - points[12].y) * h * .5f;
+    if(std::abs(dy) > .13f * r.h)
+      r.angle = dy > 0.f ? float(M_PI) : 0.f;
+  }
+  return rectValid(r, w, h, role.domain == Onnx::ModelDomain::Hand);
+}
+
+// Landmark-first refresh. Keep the detector's raw scale separate from the
+// padded network rect: padding destroys the aspect of a wide false positive.
+inline bool supportedWindow(const LandmarkWindow& win, double now)
+{
+  return win.quality >= .28f && win.confirmed >= 0. && now >= win.confirmed
+         && now - win.confirmed <= (win.quality >= .65f ? 1.85 : .85);
+}
+
+// Limit retries in elapsed time *and* frequency. A passing landmark
+// inference is required; the cached rect is never an output observation.
+inline bool retryRecentCrop(double elapsed, int lost)
+{
+  return elapsed > 0. && elapsed <= .5 && lost % 2 == 1;
+}
+
+// Never lengthen cadence on acquisition, a weak crop, a discontinuity or a
+// forced refresh. The elapsed cap limits the *extension*, not the user's period.
+inline int refreshPeriod(int cadence, int stable, double elapsed, bool recover)
+{
+  if(cadence <= 1 || recover || stable < std::max(8, cadence) || elapsed < 0. || elapsed >= .20)
+    return cadence;
+  return std::min(30, 2 * cadence);
+}
+
+// Crop units are pixels, while the published primary box is normalized.
+// Allow padding and ambiguity; this is a cheap exclusion test, not association.
+inline bool plausibleCrop(
+    const Onnx::ROI::Rect& r, const Onnx::ROI::Rect& expected, float age)
+{
+  const float span = std::max(expected.w, expected.h);
+  const float scale = std::max(r.w, r.h);
+  if(!(span > 1.f) || age < 0.f || age > .35f)
+    return true;
+  const float radius = (.68f + 2.f * age) * span;
+  const float dx = r.cx - expected.cx, dy = r.cy - expected.cy;
+  return scale >= .52f * span && dx * dx + dy * dy <= radius * radius;
+}
+
+inline bool conflictingProposal(
+    const LandmarkWindow& win,
+    const Onnx::ROI::Rect& proposal,
+    Onnx::Vec2 size)
+{
+  const auto& r = win.rect;
+  const float dw = size.x / std::max(1.f, win.anchorSize.x);
+  const float dh = size.y / std::max(1.f, win.anchorSize.y);
+  const bool expanded = dw * dh > 2.8f
+                        || (std::max(dw, dh) > 2.2f
+                            && std::max(dw, dh) > 2.f * std::min(dw, dh));
+  // Not an absolute aspect limit. A new, disjoint horizontal subject is fine.
+  return expanded
+         && std::abs(r.cx - proposal.cx) < .55f * (size.x + win.anchorSize.x)
+         && std::abs(r.cy - proposal.cy) < .55f * (size.y + win.anchorSize.y);
+}
+
+inline bool confirmWindow(
+    LandmarkWindow& win,
+    const Onnx::ROI::Rect& r,
+    Onnx::Vec2 size,
+    float score,
+    double now)
+{
+  if (conflictingProposal(win, r, size) || roiOverlap(win.rect, r) < .4f)
+    return false;
+  auto& old = win.rect;
+  const float ratio = r.w / old.w;
+  if (ratio < .65f || ratio > 1.55f || r.h < .65f * old.h
+      || r.h > 1.55f * old.h)
+    return false;
+  // Re-anchor slowly on consistent evidence. Preserve the landmark offset;
+  // never resize from the network's own regressed extent.
+  const float k = .25f;
+  const float dx = k * (r.cx - old.cx), dy = k * (r.cy - old.cy);
+  old.cx += dx;
+  old.cy += dy;
+  win.offset.x += dx;
+  win.offset.y += dy;
+  old.w += k * (r.w - old.w);
+  old.h += k * (r.h - old.h);
+  win.anchorSize.x += k * (size.x - win.anchorSize.x);
+  win.anchorSize.y += k * (size.y - win.anchorSize.y);
+  win.confirmed = now;
+  win.score = score;
+  return true;
+}
+
+// Carry orientation only across a spatially unambiguous detector refresh.
+inline void refreshOrientation(
+    Onnx::ROI::Rect& r, const Onnx::ModelRole& role, CropOrientation orientation,
+    std::span<const LandmarkWindow> prior)
+{
+  if(role.kind == Onnx::ModelKind::InstantHmr)
+    return;
+  if(orientation == CropOrientation::Inverted)
+    r.angle += float(M_PI);
+  if(orientation != CropOrientation::Auto || role.domain != Onnx::ModelDomain::Body)
+    return;
+  const LandmarkWindow* match = nullptr;
+  for(const auto& win : prior)
+    if(roiOverlap(r, win.rect) > .45f)
+    {
+      if(match)
+        return;
+      match = &win;
+    }
+  if(match)
+    r.angle = match->rect.angle;
+}
+
+// A regressor can produce a very confident face or hand on an entirely
+// uniform patch. Reject such proposals, ignoring alpha and any letterbox.
+inline bool hasCropDetail(const Onnx::ImageView& src, const Onnx::ROI::Rect& r)
+{
+  if(!src.data || !finitef(r.cx) || !finitef(r.cy) || !finitef(r.w)
+     || !finitef(r.h) || !finitef(r.angle))
+    return false;
+  const auto a = Onnx::ROI::rectToAffine(r, 12, 12);
+  const uint8_t* first = nullptr;
+  for(int y = 1; y < 12; ++y)
+    for(int x = 1; x < 12; ++x)
+    {
+      const auto p = Onnx::ROI::applyAffine(a, x, y);
+      if(!(p.x >= 0 && p.x < src.w && p.y >= 0 && p.y < src.h))
+        continue;
+      const auto* pixel = src.data + size_t(p.y) * src.rowBytes() + int(p.x) * src.channels;
+      if(!first)
+        first = pixel;
+      for(int c = 0; c < std::min(3, src.channels); ++c)
+        if(std::abs(pixel[c] - first[c]) > 2)
+          return true;
+    }
+  return false;
+}
+
 // Reject a tracked ROI that teleported or changed size implausibly vs the
 // previous one (prevents drift/collapse from compounding — re-detect instead).
 inline bool rectPlausible(const Onnx::ROI::Rect& c, const Onnx::ROI::Rect& p)

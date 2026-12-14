@@ -186,6 +186,54 @@ Edges animalSkeleton(int k)
 }
 }
 
+std::span<const Onnx::Skel::Bone> PoseDetector::predictionEdges(size_t n) const
+{
+  using namespace Onnx::Skel;
+  using namespace Skeletons;
+  constexpr auto bones = [](const auto& pairs) {
+    std::array<Bone, std::tuple_size_v<std::decay_t<decltype(pairs)>>> result;
+    size_t i = 0;
+    for(auto [a, b] : pairs) result[i++] = {a, b};
+    return result;
+  };
+  static constexpr auto animal = bones(ap10k);
+  static constexpr auto blaze = bones(blazepose);
+  static constexpr auto quadruped = bones(animalpose20);
+  static constexpr auto aic = bones(aic14);
+  static constexpr auto mpii = bones(mpii16);
+  static constexpr auto face = bones(blazeface);
+  if(m_landmark_role.domain == Onnx::ModelDomain::Animal)
+  {
+    if(n == 17) return animal;
+    if(n == 20) return quadruped;
+    return {};
+  }
+  static constexpr auto whole = [] {
+    std::array<Bone, std::size(coco17_bones) + std::size(dlib68_bones)
+                     + 2 * std::size(hand21_bones) + 6> result;
+    size_t i = 0;
+    for(auto b : coco17_bones) result[i++] = b;
+    for(int j = 0; j < 6; ++j) result[i++] = {15 + j / 3, 17 + j};
+    for(auto [a, b] : dlib68_bones) result[i++] = {23 + a, 23 + b};
+    for(int off : {91, 112})
+      for(auto [a, b] : hand21_bones) result[i++] = {off + a, off + b};
+    return result;
+  }();
+  switch(n)
+  {
+    case 6: return face;
+    case 14: return aic;
+    case 16: return mpii;
+    case 17: return coco17_bones;
+    case 21: return hand21_bones;
+    case 33: return blaze;
+    case 68: return dlib68_bones;
+    case 70: return mhr70_bones;
+    case 133: return whole;
+    default: return {};
+  }
+}
+
 // Color schemes for different body parts (float RGBA in [0,1]).
 using Onnx::Rgba;
 namespace Colors
@@ -703,6 +751,37 @@ void PoseDetector::drawOnePose(
     ov.fillCircle(toPoint(i), static_cast<float>(radius));
   }
 
+  // Diagnostic overlay in native order even when the data outlets are remapped.
+  if(inputs.preview_prediction.value)
+    if(const auto* stream = m_predictions.current(pose.track_id))
+    {
+      using S = Onnx::Temporal::Status;
+      const auto& pts = stream->output;
+      auto pixel = [&](int i) -> Onnx::Vec2 {
+        return {float(pts[i].p.x * h), float(pts[i].p.y * h)};
+      };
+      auto estimate = [&](int i) { return pts[i].status == S::Predicted || pts[i].status == S::Held; };
+      auto color = [&](int i) { ov.color(Onnx::rgb8(255, 190, 45, float(pts[i].support))); };
+      if(draw_lines)
+      {
+        ov.lineWidth(2.f);
+        for(auto [a,b] : predictionEdges(pts.size()))
+        {
+          if(!estimate(a)) std::swap(a,b);
+          if(!estimate(a) || pts[b].status == S::Missing) continue;
+          color(a);
+          const auto p = pixel(a), q = pixel(b);
+          auto at = [&](float t) -> Onnx::Vec2 { return {std::lerp(p.x,q.x,t),std::lerp(p.y,q.y,t)}; };
+          for(int k=0;k<6;++k)
+            if(pts[a].status == S::Held) ov.fillCircle(at(k/6.f),1.5f);
+            else ov.line(at(k/6.f),at((k+.6f)/6.f));
+        }
+      }
+      if(inputs.draw_landmarks.value)
+        for(int i=0;i<int(pts.size());++i)
+          if(estimate(i)) { color(i); ov.fillCircle(pixel(i),3.f); }
+    }
+
   // Bounding box: always in Box Detection, opt-in elsewhere via Draw Boxes.
   if((workflow == PoseWorkflow::BoxDetection || inputs.draw_boxes.value)
      && pose.box.w > 0.f && pose.box.h > 0.f
@@ -876,7 +955,7 @@ void PoseDetector::drawSkeleton(
   outputs.image.texture.changed = true;
 }
 
-void PoseDetector::drawAllSkeletons(PoseWorkflow workflow)
+void PoseDetector::drawAllSkeletons(PoseWorkflow workflow, int primary)
 {
   ONNX_PROF_SCOPE(Draw);
   auto& in_tex = inputs.image.texture;
@@ -889,12 +968,19 @@ void PoseDetector::drawAllSkeletons(PoseWorkflow workflow)
   fillCanvas(
       dst, reinterpret_cast<const unsigned char*>(in_tex.bytes), w, h,
       skeleton_only);
-  drawMeshes(dst, w, h, m_inst_mesh);
+  const bool only = inputs.preview_primary.value;
+  if(!only)
+    drawMeshes(dst, w, h, m_inst_mesh);
+  else if(primary >= 0)
+    drawMeshes(dst, w, h, std::span<const int>(&m_inst_mesh[primary], 1));
   {
     Overlay ov(dst, w, h);
     ov.scale = inputs.line_width.value;
-    for(const auto& pose : m_instances)
-      drawOnePose(ov, pose, workflow, w, h);
+    if(!only)
+      for(const auto& pose : m_instances)
+        drawOnePose(ov, pose, workflow, w, h);
+    else if(primary >= 0)
+      drawOnePose(ov, m_instances[primary], workflow, w, h);
   }
   outputs.image.texture.changed = true;
 }
@@ -1074,6 +1160,13 @@ void PoseDetector::appendGeometry(
       }
       break;
     }
+    case KeypointOutputFormat::XYConfidence:
+    {
+      out.reserve(out.size() + kps.size() * 3);
+      for(const auto& kp : kps)
+        out.insert(out.end(), {kp.x, kp.y, kp.confidence});
+      break;
+    }
     case KeypointOutputFormat::XYArray:
     {
       out.reserve(kps.size() * 3);
@@ -1085,6 +1178,13 @@ void PoseDetector::appendGeometry(
           out.push_back(kp.y);
         }
       }
+      break;
+    }
+    case KeypointOutputFormat::XYZConfidence:
+    {
+      out.reserve(out.size() + kps.size() * 4);
+      for(const auto& k : kps)
+        out.insert(out.end(), {k.x, k.y, k.z, k.confidence});
       break;
     }
     case KeypointOutputFormat::XYZArray:

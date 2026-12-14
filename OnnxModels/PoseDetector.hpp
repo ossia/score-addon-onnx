@@ -8,8 +8,9 @@
 #include <Onnx/helpers/PoseTracker.hpp>
 #include <Onnx/helpers/ROI.hpp>
 #include <Onnx/helpers/SkeletonFormats.hpp>
-#include <Onnx/helpers/TimedLandmarks.hpp>
+#include <Onnx/helpers/LandmarkPrediction.hpp>
 #include <OnnxModels/ModelLoader.hpp>
+#include <OnnxModels/PosePreprocess.hpp>
 #include <OnnxModels/Utils.hpp>
 #include <cmath>
 #include <halp/controls.hpp>
@@ -20,6 +21,7 @@
 #include <halp/texture.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -143,6 +145,11 @@ enum class PoseRenderMode
   SkeletonOnly,    // Draw skeleton on black background
 };
 
+// The single-pose outlets can follow a subject without modifying association.
+enum class TargetLoss { Blank, Hold, Predict };
+enum class PrimarySelection { Confidence, Largest, Follow, TrackID, Lock };
+enum class CropOrientation { Auto, Detector, Inverted };
+
 // Keypoint data output format
 enum class KeypointOutputFormat
 {
@@ -193,6 +200,8 @@ enum class KeypointOutputFormat
   // faces index them in the Body Model file's order).
   MeshVertices,
   WorldXYZConfidence, // Fixed (metric x, y, z, confidence) for every world joint.
+  XYConfidence, // Fixed x,y,confidence for every joint, including weak ones.
+  XYZConfidence, // Fixed screen x,y, model z and confidence (including RTMW3D).
   // No triangles + smooth normals format: score's mesh objects recompute
   // normals from the soup.
 };
@@ -237,6 +246,40 @@ struct PoseJob
   ModelJob<const Onnx::Mhr::Model> body;
 };
 
+// A short-lived, detector-anchored window. Never infer absolute scale from a
+// model which may simply regress the extent of the crop it was given.
+struct LandmarkWindow
+{
+  Onnx::ROI::Rect rect;
+  Onnx::Vec2 offset{};
+  float score{};
+  double confirmed{-1.};
+  Onnx::Vec2 anchorSize{}; // raw detector extent before aspect-ratio padding
+  float quality{};
+};
+
+// Box tracking has no landmark batch, ROI array or mesh slots to budget.
+inline constexpr int maxTrackedBoxes = 128;
+inline constexpr int instanceBudget(PoseWorkflow workflow, int requested)
+{
+  return std::clamp(requested, 1, workflow == PoseWorkflow::BoxDetection ? maxTrackedBoxes : 16);
+}
+
+// One previous sample per published identity. Only adjacent observations may
+// contribute motion; never infer speed from a birth, a hold or a reappearance.
+struct CrowdSummary
+{
+  struct Sample
+  {
+    int id;
+    float x, y;
+  };
+  std::array<Sample, maxTrackedBoxes> previous;
+  int size{};
+  double time{};
+  void update(std::span<const DetectedPose> poses, double now, std::vector<float>& out);
+};
+
 struct PoseDetector : OnnxObject
 {
 public:
@@ -262,7 +305,7 @@ public:
 
     struct : halp::combobox_t<"Workflow", PoseWorkflow>
     {
-      halp_meta(description, "Pose estimation model type");
+      halp_meta(description, "Auto detects the model structure. Choose a workflow to disambiguate models or select box-only output.");
 
     } workflow;
 
@@ -296,7 +339,8 @@ public:
       halp_meta(
           description,
           "Layout of the Geometry outlets, for GPU rendering: flat keypoint "
-          "arrays, bone lines, the detection bounding box (XYWH / X1Y1X2Y2, "
+          "arrays (XYConfidence retains every joint), bone lines, the detection "
+          "bounding box (XYWH / X1Y1X2Y2, "
           "normalized [0,1]), Flattened — the full per-instance record "
           "(ids + box + keypoints) — or, for 3D models, World XYZ (metres, "
           "hip-origin), World XYZ Confidence (one xyzw per joint; w is confidence, "
@@ -315,9 +359,8 @@ public:
     {
       halp_meta(
           description,
-          "Two-stage only: derive the ROI from the previous frame's landmarks "
-          "and skip the detector (faster + steadier, like MediaPipe). "
-          "Experimental — feedback can drift on some models; off by default.");
+          "Follow landmarks between detections for two-stage models and MoveNet. "
+          "Not applicable to end-to-end detectors (YOLO, RTMO).");
       bool value = false;
     } track_roi;
 
@@ -337,16 +380,16 @@ public:
       halp_meta(
           description,
           "Track every person/hand/face across frames and emit them all with a "
-          "persistent ID + stable per-ID color (ByteTrack: Kalman + two-stage + "
-          "OKS). Enables multi-instance output. Requires a Detection Model.");
+          "persistent ID and per-ID color. Single-stage models such as RTMO do not "
+          "require a separate Detection Model.");
       bool value = false;
     } track_ids;
 
-    struct : halp::spinbox_i32<"Max Instances", halp::range{1, 16, 5}>
+    struct : halp::spinbox_i32<"Max Instances", halp::range{1, maxTrackedBoxes, 5}>
     {
       halp_meta(
           description,
-          "Max simultaneous tracked instances (top-K by score). Track IDs only.");
+          "Max simultaneous outputs by score. Up to 128 for Box Detection; pose and mesh workflows cap at 16.");
     } max_instances;
 
     struct : halp::spinbox_i32<"Detector Cadence", halp::range{1, 30, 4}>
@@ -354,7 +397,8 @@ public:
       halp_meta(
           description,
           "Track ROI: re-run the detector every N frames; reuse per-track ROIs "
-          "in between (1 = detect every frame). Track IDs + Track ROI only.");
+          "in between (1 = detect every frame). Also applies to single top-down "
+          "models; MediaPipe single-subject models re-detect on loss.");
     } detector_cadence;
 
     ModelPort<"Re-ID Model"> reid_model;
@@ -416,17 +460,16 @@ public:
       halp_meta(
           description,
           "Reject an id->detection match that is an implausible jump: None, "
-          "MaxSpeed (an id can't cross the frame in one step), or Mahalanobis "
-          "(Kalman gating distance, gap-aware). An appearance/ReID match can "
-          "still re-acquire across the gate.");
+          "MaxSpeed (observed center speed), or Mahalanobis "
+          "(Kalman gating distance, gap-aware). Use Joint Gate for individual landmarks.");
     } motion_gate;
 
     struct : halp::hslider_f32<"Max Speed", halp::range{0.25, 6., 2.}>
     {
       halp_meta(
           description,
-          "MaxSpeed gate budget: max per-frame center move, in units of the "
-          "track's box size (scaled by how long it was lost). Lower = stricter.");
+          "Maximum center displacement in box sizes per 1/30 second, "
+          "scaled by measured time since last observation. Lower = stricter.");
     } max_speed;
 
     struct : halp::toggle<"Birth Gate">
@@ -595,6 +638,135 @@ public:
           "to inference.");
     } lookahead;
 
+    struct : halp::enum_t<PrimarySelection, "Primary Subject">
+    {
+      halp_meta(description, "Track IDs: select Detection and Geometry by confidence, "
+          "largest box, follow the largest with size hysteresis, or require a specific ID. "
+          "Lock acquires the largest subject and requires compatible position and size to reacquire. Switch modes to release. Poses includes all tracks unless Focus Inference is enabled.");
+    } primary_selection;
+    struct : halp::spinbox_i32<"Subject ID", halp::range{0, 1000000, 1}>
+    {
+      halp_meta(description, "TrackID mode only. No primary output when this ID is absent.");
+    } subject_id;
+    struct : halp::toggle<"Preview Primary Only">
+    {
+      halp_meta(description, "Draw only the selected subject, without hiding other tracks from the data outlets.");
+      bool value = false;
+    } preview_primary;
+    struct : halp::toggle<"SimCC Peak Scores">
+    {
+      halp_meta(description, "For SimCC models trained with raw target peaks, use the weaker "
+          "X/Y peak instead of sigmoid logits. Retune Min Confidence for this scale. "
+          "CIGPose already uses peaks. Explicit model metadata takes priority.");
+      bool value = false;
+    } simcc_peaks;
+    struct : halp::enum_t<CropOrientation, "Crop Orientation">
+    {
+      halp_meta(description, "Track ROI on top-down landmarks: Auto follows COCO torso inversion; "
+          "Detector retains detector alignment; Inverted adds a half-turn. Does not rotate camera-conditioned 3D or MediaPipe crops.");
+    } crop_orientation;
+
+    struct : halp::toggle<"Joint Gate">
+    {
+      halp_meta(description, "Reject isolated landmark jumps before smoothing. Works with or without Track IDs. Rejected joints have zero confidence.");
+      bool value = false;
+    } joint_gate;
+    struct : halp::hslider_f32<"Joint Speed", halp::range{0.5, 20., 6.}>
+    {
+      halp_meta(description, "Joint Gate: approximate subject sizes per second relative to subject motion. Lower rejects more fast gestures.");
+    } joint_speed;
+    struct : halp::toggle<"Re-ID Overrides Gate">
+    {
+      halp_meta(description, "Allow a strong appearance match to bypass the track motion gate, not the joint gate.");
+      bool value = true;
+    } reid_override;
+    struct : halp::enum_t<TargetLoss, "Target Loss">
+    {
+      halp_meta(description, "Follow or Lock: blank the primary outputs, hold, or extrapolate screen position while waiting. Held and predicted samples have zero confidence.");
+    } target_loss;
+    struct : halp::spinbox_i32<"Follow Grace (ms)", halp::range{0, 2000, 0}>
+    {
+      halp_meta(description, "How long Follow waits for a missing ID before selecting another. Lock uses this only for Hold/Predict, then blanks without releasing.");
+    } follow_grace;
+    struct : halp::toggle<"Validate SimCC">
+    {
+      halp_meta(description, "Reject padded or saturated coordinates, discount competing peaks, and use detector evidence for instance scores. Combine with SimCC Peak Scores for raw peak exports.");
+      bool value = false;
+    } validate_simcc;
+    struct : halp::hslider_f32<"SimCC Peak Scale", halp::range{0.1, 10., 1.}>
+    {
+      halp_meta(description, "Raw peak corresponding to full confidence, before clipping. Only affects peak scores. Use 1 for native MMPose scores.");
+    } peak_scale;
+    struct : halp::toggle<"Landmark Priority">
+    {
+      halp_meta(description, "Track ROI: keep a supported top-down crop through detector misses and inconsistent replacements. Follow protects the current ID against oversized challengers.");
+      bool value = false;
+    } landmark_priority;
+    struct : halp::toggle<"Bilateral Correction">
+    {
+      halp_meta(description, "Joint Gate: compare mirrored chain assignments before smoothing. Requires recent confident measurements of both sides.");
+      bool value = false;
+    } bilateral;
+
+    // Append only: old presets store absolute port indices.
+    struct : halp::enum_t<Onnx::Prediction::Mode, "Joint Loss">
+    {
+      halp_meta(description, "Fill short gaps in Prediction Geometry only. Enable to also reconstruct bracketed gaps in Temporal Geometry. Never feeds tracking or One Euro.");
+    } joint_loss;
+    struct : halp::hslider_f32<"Prediction Threshold", halp::range{0., 1., 0.}>
+    {
+      halp_meta(description, "Zero follows Min Confidence. Weaker or rejected points are not measurements.");
+    } prediction_threshold;
+    halp::hslider_f32<"Prediction Horizon (ms)", halp::range{0., 500., 100.}> prediction_horizon;
+    halp::hslider_f32<"Velocity Half-Life (ms)", halp::range{10., 500., 100.}> velocity_half_life;
+    halp::hslider_f32<"Regression History (ms)", halp::range{10., 300., 80.}> velocity_history;
+    halp::hslider_f32<"Recovery (ms)", halp::range{0., 200., 35.}> prediction_recovery;
+    struct : halp::toggle<"Preview Prediction">
+    {
+      halp_meta(description, "Mark predicted and held native joints. Does not change Geometry or Detection.");
+      bool value = false;
+    } preview_prediction;
+    struct : halp::toggle<"Local Redetection">
+    {
+      halp_meta(description, "Lock with Track ROI: search a local image region when the target crop is lost. May run one additional detector pass.");
+      bool value = false;
+    } local_redetection;
+    struct : halp::hslider_f32<"Min Lock Span", halp::range{0., 1., 0.}>
+    {
+      halp_meta(description, "Lock only: minimum longer box side in frame heights. Smaller subjects remain in Poses. Zero disables the floor.");
+    } lock_span;
+    struct : halp::spinbox_i32<"Search Delay (ms)", halp::range{0, 2000, 550}>
+    {
+      halp_meta(description, "Local Redetection with Landmark Priority: wait this long after detector confirmation while landmarks still support the crop. Missing crops retry immediately.");
+    } search_delay;
+    struct : halp::toggle<"Adaptive Refresh">
+    {
+      halp_meta(description, "Track ROI: outside Lock, defer periodic detection for stable Priority or fully occupied hand crops. Retry recent FaceMesh and BlazePose crops on loss. Discovery of new subjects may take longer.");
+      bool value = false;
+    } adaptive_refresh;
+    struct : halp::toggle<"Focus Inference">
+    {
+      halp_meta(description, "Two-stage Lock with Track ROI: after acquisition skip unrelated landmark crops. Poses and native outlets will omit bystanders. Leave off for multi-person mappings.");
+      bool value = false;
+    } focus_inference;
+
+    struct : halp::combobox_t<"Detector Input", PixelInput>
+    {
+      halp_meta(description, "Detection Model pixel order and scaling. Auto uses the model contract or family defaults. Raw 0-255 for embedded normalization.");
+    } detector_input;
+    struct : halp::combobox_t<"Landmark Input", PixelInput>
+    {
+      halp_meta(description, "Landmark Model pixel order and scaling, including single-stage models. Leave on Auto unless the export requires a different transform.");
+    } landmark_input;
+    struct : halp::lineedit<"Detector Mean / Std", "0 0 0 1 1 1">
+    {
+      halp_meta(description, "Custom only. Three means then three positive divisors, space separated, in tensor channel order and 0-255 units. Invalid input uses Auto.");
+    } detector_stats;
+    struct : halp::lineedit<"Landmark Mean / Std", "0 0 0 1 1 1">
+    {
+      halp_meta(description, "Custom only. Three means then three positive divisors, space separated, in tensor channel order and 0-255 units. Invalid input uses Auto.");
+    } landmark_stats;
+
   } inputs;
 
   struct
@@ -644,121 +816,464 @@ public:
     halp::val_port<"Frame Interval (ms)", float> frame_interval;
     halp::val_port<"Temporal Age (ms)", float> temporal_age;
     halp::val_port<"Temporal Time (s)", double> temporal_time;
+    halp::val_port<"Prediction Geometry", std::vector<float>> prediction_geometry;
+    halp::val_port<"Prediction Status", std::vector<float>> prediction_status;
+    halp::val_port<"Temporal Status", std::vector<float>> temporal_status;
+    // Appended: do not shift the ports saved in older documents.
+    halp::val_port<"Crowd", std::vector<float>> crowd;
   } outputs;
 
-  // Inspector layout: group the controls into meaningful tabs.
+// The score section layouts and halp::look arrived together. Standalone
+// bindings pin an older Avendish and only need the ports, not this node UI.
+#if __has_include(<score/graphics/layouts/GraphicsStripDetailLayout.hpp>)
+  // The node layout is independent of the serialized inlet order above.
+  // Use stable sections: changing a mode must not move ports or cable anchors.
   struct ui
   {
     halp_meta(name, "Pose Detector")
     halp_meta(layout, halp::layouts::tabs)
-    halp_meta(background, halp::colors::background_mid)
+    halp_meta(background, halp::colors::background_dark)
+
+    using Primary = PrimarySelection;
+    using Method = Onnx::Temporal::Method;
+    using Loss = Onnx::Prediction::Mode;
+    static constexpr halp::look combo{.widget = halp::control_widget::combo};
+    static constexpr auto predictionEnabled()
+    {
+      return halp::enabled_when<
+          &ins::joint_loss, Loss::Hold, Loss::Subject, Loss::Velocity, Loss::Damped,
+          Loss::AlphaBeta, Loss::Regression, Loss::Kalman, Loss::Articulated,
+          Loss::Angular, Loss::IMM>{};
+    }
 
     struct
     {
       halp_meta(name, "Models")
-      halp_meta(layout, halp::layouts::vbox)
-      halp::item<&ins::model> model;
-      halp::item<&ins::det_model> det_model;
-      halp::item<&ins::detector_tiles> detector_tiles;
-      halp::item<&ins::workflow> workflow;
-      halp::item<&ins::detection_class> detection_class;
-      halp::item<&ins::class_file> class_file;
-      halp::item<&ins::body_model> body_model;
+      halp_meta(layout, halp::layouts::hbox)
+      halp_meta(spacing, 8.)
+      struct
+      {
+        halp_meta(name, "Pipeline")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::model> model;
+        halp::item<&ins::det_model> det_model;
+        halp::item<&ins::workflow> workflow;
+        halp::item<&ins::landmark_input> landmark_input;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<
+                &ins::landmark_input, PixelInput::RGB_Custom, PixelInput::BGR_Custom>{};
+          }
+          halp::item<&ins::landmark_stats, halp::label_as("Mean / Std")> stats;
+        } custom;
+      } pipeline;
+      struct
+      {
+        halp_meta(name, "Object detection")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::detection_class> detection_class;
+        halp::item<&ins::class_file> class_file;
+        halp::item<&ins::detector_tiles> detector_tiles;
+        halp::item<&ins::detector_input> detector_input;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<
+                &ins::detector_input, PixelInput::RGB_Custom, PixelInput::BGR_Custom>{};
+          }
+          halp::item<&ins::detector_stats, halp::label_as("Mean / Std")> stats;
+        } custom;
+      } objects;
+      struct
+      {
+        halp_meta(name, "Decoder overrides")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::simcc_peaks> simcc_peaks;
+        halp::item<&ins::peak_scale> peak_scale;
+        halp::item<&ins::validate_simcc> validate_simcc;
+      } advanced;
     } models_tab;
 
-    // Tracking tab, split into three columns: core tracking, ROI feedback, and
-    // the plausibility gates.
     struct
     {
       halp_meta(name, "Tracking")
       halp_meta(layout, halp::layouts::hbox)
-
+      halp_meta(spacing, 8.)
       struct
       {
-        halp_meta(name, "Tracking")
-        halp_meta(layout, halp::layouts::vbox)
-        // Min Confidence belongs with tracking: it is the detection-acceptance
-        // threshold that gates which instances are tracked.
+        halp_meta(name, "Detections")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
         halp::item<&ins::min_confidence> min_confidence;
         halp::item<&ins::min_size> min_size;
-        halp::item<&ins::track_ids> track_ids;
+        halp::item<&ins::hold_frames, halp::label_as("Hold (frames)")> hold_frames;
+      } accept;
+      struct
+      {
+        halp_meta(name, "Identities")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
         halp::item<&ins::max_instances> max_instances;
-        halp::item<&ins::track_memory> track_memory;
-        halp::item<&ins::hold_frames> hold_frames;
-      } core;
-
-      halp::spacing sp1{.width = 12, .height = 1};
-
+        halp::item<&ins::track_ids> track_ids;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::track_ids, true>{};
+          }
+          halp::item<&ins::track_memory, halp::label_as("Memory (frames)")> track_memory;
+          halp::item<&ins::birth_gate> birth_gate;
+          halp::item<&ins::strict_confirm> strict_confirm;
+        } multi;
+      } tracks;
       struct
       {
-        halp_meta(name, "ROI")
-        halp_meta(layout, halp::layouts::vbox)
-        halp::item<&ins::track_roi> track_roi;
-        halp::item<&ins::detector_cadence> detector_cadence;
-      } roi;
-
-      halp::spacing sp2{.width = 12, .height = 1};
-
-      struct
-      {
-        halp_meta(name, "Gates")
-        halp_meta(layout, halp::layouts::vbox)
-        halp::item<&ins::motion_gate> motion_gate;
-        halp::item<&ins::max_speed> max_speed;
-        halp::item<&ins::birth_gate> birth_gate;
-        halp::item<&ins::strict_confirm> strict_confirm;
-      } gates;
+        halp_meta(name, "Primary output")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::primary_selection, combo> primary_selection;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::track_ids, true>{};
+          }
+          struct
+          {
+            halp_meta(layout, halp::layouts::vbox)
+            static constexpr auto condition()
+            {
+              return halp::enabled_when<&ins::primary_selection, Primary::TrackID>{};
+            }
+            halp::item<&ins::subject_id> subject_id;
+          } exact;
+          struct
+          {
+            halp_meta(layout, halp::layouts::vbox)
+            static constexpr auto condition()
+            {
+              return halp::enabled_when<&ins::primary_selection, Primary::Follow, Primary::Lock>{};
+            }
+            halp::item<&ins::target_loss, combo> target_loss;
+            halp::item<&ins::follow_grace> follow_grace;
+          } loss;
+          struct
+          {
+            halp_meta(layout, halp::layouts::vbox)
+            static constexpr auto condition()
+            {
+              return halp::enabled_when<&ins::primary_selection, Primary::Lock>{};
+            }
+            halp::item<&ins::lock_span> lock_span;
+          } size;
+        } tracked;
+      } subject;
     } tracking_tab;
 
     struct
     {
-      halp_meta(name, "Re-ID")
-      halp_meta(layout, halp::layouts::vbox)
-      halp::item<&ins::reid_model> reid_model;
-      halp::item<&ins::reid> reid;
-      halp::item<&ins::reid_weight> reid_weight;
-      halp::item<&ins::reid_preprocess> reid_preprocess;
-      halp::item<&ins::reid_memory> reid_memory;
-      halp::item<&ins::reid_margin> reid_margin;
-    } reid_tab;
+      halp_meta(name, "Crops")
+      halp_meta(layout, halp::layouts::hbox)
+      halp_meta(spacing, 8.)
+      struct
+      {
+        halp_meta(name, "Landmark crop")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::track_roi> track_roi;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::track_roi, true>{};
+          }
+          halp::item<&ins::crop_orientation, combo> crop_orientation;
+          halp::item<&ins::landmark_priority> landmark_priority;
+        } framing;
+      } feedback;
+      struct
+      {
+        halp_meta(name, "Inference")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        static constexpr auto condition()
+        {
+          return halp::enabled_when<&ins::track_roi, true>{};
+        }
+        halp::item<&ins::detector_cadence> detector_cadence;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<
+                &ins::primary_selection, Primary::Confidence, Primary::Largest,
+                Primary::Follow, Primary::TrackID>{};
+          }
+          halp::item<&ins::adaptive_refresh> adaptive_refresh;
+        } refresh;
+      } schedule;
+      struct
+      {
+        halp_meta(name, "Lock recovery")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        static constexpr auto condition()
+        {
+          return halp::enabled_when<&ins::primary_selection, Primary::Lock>{};
+        }
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::track_ids, true>{};
+          }
+          struct
+          {
+            halp_meta(layout, halp::layouts::vbox)
+            static constexpr auto condition()
+            {
+              return halp::enabled_when<&ins::track_roi, true>{};
+            }
+            halp::item<&ins::focus_inference> focus_inference;
+            halp::item<&ins::local_redetection> local_redetection;
+            struct
+            {
+              halp_meta(layout, halp::layouts::vbox)
+              static constexpr auto condition()
+              {
+                return halp::enabled_when<&ins::local_redetection, true>{};
+              }
+              struct
+              {
+                halp_meta(layout, halp::layouts::vbox)
+                static constexpr auto condition()
+                {
+                  return halp::enabled_when<&ins::landmark_priority, true>{};
+                }
+                halp::item<&ins::search_delay> search_delay;
+              } support;
+            } delay;
+          } focused;
+        } tracking;
+      } search;
+    } crops_tab;
 
     struct
     {
-      halp_meta(name, "Smoothing")
-      halp_meta(layout, halp::layouts::vbox)
-      halp::item<&ins::smoothing> smoothing;
-      halp::item<&ins::smoothing_amount> smoothing_amount;
-      halp::item<&ins::temporal_method> temporal_method;
-      halp::item<&ins::lookahead> lookahead;
-    } smoothing_tab;
+      halp_meta(name, "Motion")
+      halp_meta(layout, halp::layouts::hbox)
+      halp_meta(spacing, 8.)
+      struct
+      {
+        halp_meta(name, "Track motion")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        static constexpr auto condition()
+        {
+          return halp::enabled_when<&ins::track_ids, true>{};
+        }
+        halp::item<&ins::motion_gate> motion_gate;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::motion_gate, Onnx::Track::MotionGate::MaxSpeed>{};
+          }
+          halp::item<&ins::max_speed> max_speed;
+        } speed;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::reid, true>{};
+          }
+          halp::item<&ins::reid_override> reid_override;
+        } bypass;
+      } tracks;
+      struct
+      {
+        halp_meta(name, "Joint motion")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::joint_gate> joint_gate;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::joint_gate, true>{};
+          }
+          halp::item<&ins::joint_speed> joint_speed;
+          halp::item<&ins::bilateral> bilateral;
+        } validation;
+      } joints;
+      struct
+      {
+        halp_meta(name, "Appearance")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        static constexpr auto condition()
+        {
+          return halp::enabled_when<&ins::track_ids, true>{};
+        }
+        halp::item<&ins::reid_model> reid_model;
+        halp::item<&ins::reid> reid;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::reid, true>{};
+          }
+          halp::item<&ins::reid_preprocess, combo> reid_preprocess;
+          halp::item<&ins::reid_weight> reid_weight;
+          halp::item<&ins::reid_memory, halp::label_as("Memory (frames)")> reid_memory;
+          halp::item<&ins::reid_margin> reid_margin;
+        } parameters;
+      } appearance;
+    } motion_tab;
 
-    // Preview: everything that only changes the "Out" image (what is drawn and
-    // on what background). None of it touches the data outlets.
     struct
     {
-      halp_meta(name, "Preview")
-      halp_meta(layout, halp::layouts::vbox)
-      halp::item<&ins::output_mode> output_mode;
-      halp::item<&ins::draw_skeleton> draw_skeleton;
-      halp::item<&ins::line_width> line_width;
-      halp::item<&ins::draw_landmarks> draw_landmarks;
-      halp::item<&ins::draw_boxes> draw_boxes;
-      halp::item<&ins::draw_mesh> draw_mesh;
-    } preview_tab;
+      halp_meta(name, "Timing")
+      halp_meta(layout, halp::layouts::hbox)
+      halp_meta(spacing, 8.)
+      struct
+      {
+        halp_meta(name, "Filtering")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::smoothing> smoothing;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::smoothing, true>{};
+          }
+          halp::item<&ins::smoothing_amount, halp::label_as("Amount")> smoothing_amount;
+        } strength;
+        halp::item<&ins::temporal_method, combo> temporal_method;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<
+                &ins::temporal_method, Method::KalmanRTS, Method::RobustPolynomial,
+                Method::Linear, Method::Hermite>{};
+          }
+          halp::item<&ins::lookahead> lookahead;
+        } delay;
+      } filter;
+      struct
+      {
+        halp_meta(name, "Prediction")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::joint_loss> joint_loss;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return predictionEnabled();
+          }
+          halp::item<&ins::prediction_threshold, halp::label_as("Threshold")> prediction_threshold;
+          halp::item<&ins::prediction_horizon, halp::label_as("Horizon (ms)")> prediction_horizon;
+          halp::item<&ins::prediction_recovery> prediction_recovery;
+        } predict;
+      } gaps;
+      struct
+      {
+        halp_meta(name, "Velocity")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<
+                &ins::joint_loss, Loss::Damped, Loss::Kalman, Loss::Articulated,
+                Loss::Angular, Loss::IMM>{};
+          }
+          halp::item<&ins::velocity_half_life, halp::label_as("Half-life (ms)")> velocity_half_life;
+        } decay;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return halp::enabled_when<&ins::joint_loss, Loss::Regression>{};
+          }
+          halp::item<&ins::velocity_history, halp::label_as("Fit window (ms)")> velocity_history;
+        } regression;
+      } velocity;
+    } timing_tab;
 
-    // Output is the LAST tab: what the data outlets carry (layout, skeleton,
-    // mesh space and keypoint source), set once and forgotten. Skeleton lives
-    // here because it defines the emitted joint layout; the preview follows it.
     struct
     {
       halp_meta(name, "Output")
-      halp_meta(layout, halp::layouts::vbox)
-      halp::item<&ins::data_format> data_format;
-      halp::item<&ins::skeleton_type> skeleton_type;
-      halp::item<&ins::mesh_space> mesh_space;
-      halp::item<&ins::mesh_keypoints> mesh_keypoints;
+      halp_meta(layout, halp::layouts::hbox)
+      halp_meta(spacing, 8.)
+      struct
+      {
+        halp_meta(name, "Geometry")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::data_format> data_format;
+        halp::item<&ins::skeleton_type> skeleton_type;
+      } data;
+      struct
+      {
+        halp_meta(name, "Preview")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::output_mode, combo> output_mode;
+        halp::item<&ins::draw_skeleton> draw_skeleton;
+        halp::item<&ins::draw_landmarks> draw_landmarks;
+        halp::item<&ins::draw_boxes> draw_boxes;
+        halp::item<&ins::line_width> line_width;
+        halp::item<&ins::preview_primary> preview_primary;
+        struct
+        {
+          halp_meta(layout, halp::layouts::vbox)
+          static constexpr auto condition()
+          {
+            return predictionEnabled();
+          }
+          halp::item<&ins::preview_prediction> preview_prediction;
+        } estimated;
+      } preview;
+      struct
+      {
+        halp_meta(name, "Body mesh")
+        halp_meta(layout, halp::layouts::section)
+        halp_meta(background, halp::colors::background_mid)
+        halp::item<&ins::body_model> body_model;
+        halp::item<&ins::mesh_space> mesh_space;
+        halp::item<&ins::mesh_keypoints> mesh_keypoints;
+        halp::item<&ins::draw_mesh> draw_mesh;
+      } mesh;
     } output_tab;
   };
+#endif
 
   PoseDetector() noexcept;
   ~PoseDetector();
@@ -774,6 +1289,10 @@ public:
 
 private:
   Onnx::Temporal::History<PoseKeypoint> m_temporal;
+  Onnx::Prediction::Bank m_predictions;
+  Onnx::Prediction::Settings predictionSettings() const;
+  void observeLandmarks(const DetectedPose&);
+  std::span<const Onnx::Skel::Bone> predictionEdges(size_t n) const;
   friend struct PoseDetectorReplay; // test harness: deterministic simulated arrivals
   void onFreshFrame(double arrival_seconds);
   void processFrame(double arrival_seconds);
@@ -800,6 +1319,11 @@ private:
       const Onnx::ModelRole& role, const Onnx::ImageView& src,
       Onnx::ModelDomain target, int keep_class,
       Onnx::OnnxRunContext* ctx_override, float score_thr);
+
+  std::vector<Onnx::Detection::Detection> detectTile(
+      const Onnx::ModelRole& role, const Onnx::ImageView& src,
+      Onnx::ModelDomain target, int keep_class, Onnx::OnnxRunContext* ctx_override,
+      float score_thr, int x, int y, int tw, int th);
 
   // Stage 2: run the landmark/pose model on the crop defined by M
   // (crop-pixels -> image-pixels), then map keypoints back through M.
@@ -860,7 +1384,7 @@ private:
   // Single-stage YOLO-pose on the full frame.
   void runYOLOPose(const Onnx::ImageView& src, const Onnx::Affine& M);
 
-  // Single-stage RTMO on the full frame (dets + keypoints, NMS-free).
+  // Single-stage RTMO on the full frame (dets + keypoints).
   void runSpikePose(SpikePoseStream&, const Onnx::ImageView& src, bool detect);
   void runRTMO(const Onnx::ImageView& src);
 
@@ -889,7 +1413,7 @@ private:
   void drawSkeleton(
       const DetectedPose& pose, PoseWorkflow workflow, int mesh_slot = -1);
   // Draw all of m_instances onto one output image (multi-instance path).
-  void drawAllSkeletons(PoseWorkflow workflow);
+  void drawAllSkeletons(PoseWorkflow workflow, int primary);
   // Draw one pose's connections + points into an open ctx overlay.
   void drawOnePose(
       Overlay& ov, const DetectedPose& pose, PoseWorkflow workflow, int w,
@@ -1051,6 +1575,7 @@ private:
   Onnx::ModelRole m_detector_role;
   Onnx::PoseSmoother m_smoother;
   // Prior published native sample for the historical face/hand confidence blend.
+  CrowdSummary m_crowd;
   double m_arrival_seconds{};
   Onnx::ExtraJointSmoothing<PoseKeypoint> m_display_smoothing;
   std::vector<PoseKeypoint> m_prev_detail_kps;
@@ -1080,6 +1605,31 @@ private:
   Onnx::Track::PoseTracker m_tracker;
 
   // Tracking-loop state (two-stage path)
+  std::array<LandmarkWindow, 16> m_windows{};
+  int m_window_count{};
+  int m_primary_id{-1};
+  bool m_was_locked{};
+  double m_last_search{-1.};
+  double m_last_global{-1.}, m_last_multi{-1.}, m_last_crop{-1.};
+  Onnx::ROI::Rect m_good_crop{};
+  int m_stable_frames{}, m_spare_frames{};
+  bool m_recover{}, m_was_focused{};
+  // Per-input work counters for replay, including refinement passes.
+  int m_region_calls{}, m_crop_count{}, m_batch_slots{};
+  float m_lock_area{};
+  int lockedPrimary() const;
+  void searchTarget(const Onnx::ModelRole&, const Onnx::ImageView&);
+  int m_challenger{-1};
+  double m_challenge_since{-1.};
+  Onnx::JointGate m_joint_gate;
+  DetectedPose m_follow_pose{};
+  double m_follow_seen{-1.};
+  float m_follow_vx{}, m_follow_vy{};
+  int m_follow_layout{-1};
+  bool waitingForTarget() const;
+  int m_frame_w{}, m_frame_h{};
+  bool m_was_multi{}, m_was_roi{}, m_was_priority{};
+  CropOrientation m_orientation{};
   bool m_tracking{false};               // valid ROI carried from prev frame?
   Onnx::RectSmoother m_roi_smoother;    // temporal ROI stabilization
   std::vector<PoseKeypoint> m_last_keypoints; // image-normalized, prev frame
@@ -1104,6 +1654,7 @@ private:
   boost::container::vector<float> m_reid_tmp;   // per-crop reid build scratch
 
   // YoloxDetector input range, probed per detection model (see runDetector).
+  PixelOverride m_detector_input, m_landmark_input;
   enum class YoloxRange : uint8_t { Unknown, Unit, Raw } m_yolox_range{};
   std::string m_last_cfg_log; // de-dup for the debug config trace
 

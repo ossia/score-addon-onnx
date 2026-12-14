@@ -85,8 +85,9 @@ if(EMSCRIPTEN)
   )
   FetchContent_MakeAvailable(onnxruntime)
 else()
-  # github.com/microsoft/onnxruntime and its release assets are gone; the NuGet
-  # packages carry the same binaries (identical sha256) and headers.
+  # GitHub release assets were unavailable during the November 2026 outage.
+  # Keep the SHA256-pinned NuGet packages: no dependency on GitHub releases,
+  # and the same Linux x64 CUDA 13 binaries for 1.27.1.
   set(_ort_nuget_package "Microsoft.ML.OnnxRuntime")
   set(_ort_nuget_hash "9359e46eba4482ded00e678c98f22b68f51bb411d7934f5516d64050edfa3383")
   set(_ort_lipo_rids "")

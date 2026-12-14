@@ -111,6 +111,67 @@ Onnx::ROI::Rect PoseDetector::refineHandRect(
   return rectValid(r, src.w, src.h, /*small_subjects=*/true) ? r : rect;
 }
 
+// Retry only missing targets, not every global detection. The previous
+// published crop includes model padding; compare in crop space, not raw
+// detector box space. The tile is a strided view, not a second image.
+void PoseDetector::searchTarget(const Onnx::ModelRole& role, const Onnx::ImageView& src)
+{
+  const float age = float(m_arrival_seconds - m_follow_seen);
+  if(age < 0.f || (m_last_search >= 0. && m_arrival_seconds - m_last_search < .06))
+    return;
+  const auto& b = m_follow_pose.box;
+  const int w = src.w, h = src.h;
+  const float cx = (b.x + .5f * b.w + std::clamp(std::min(.1f, age) * m_follow_vx, -.12f, .12f)) * w;
+  const float cy = (b.y + .5f * b.h + std::clamp(std::min(.1f, age) * m_follow_vy, -.12f, .12f)) * h;
+  const float size = std::max(b.w * w, b.h * h);
+  if(!(size > 1.f && std::isfinite(cx) && std::isfinite(cy)))
+    return;
+  auto compatible = [&](const auto& d) {
+    const auto r = detectionRect(role, d, w, h);
+    const float scale = std::max(r.w, r.h) / size;
+    return scale > .75f && scale < 2.f && std::hypot(r.cx - cx, r.cy - cy) < .5f * size;
+  };
+  if(std::any_of(m_dets.begin(), m_dets.end(), compatible))
+    return;
+  const int side = int(std::min(float(std::min(w,h)), (2.f + std::min(age, 1.f)) * size));
+  if(side < 32 || (side == w && side == h))
+    return;
+  const int x = std::clamp(int(cx) - side / 2, 0, w - side);
+  const int y = std::clamp(int(cy) - side / 2, 0, h - side);
+  m_last_search = m_arrival_seconds;
+  auto local = detectTile(m_detector_role, src, role.domain, detectorClass(), nullptr, -1.f,
+                          x, y, side, side);
+  for(auto& d : local)
+    if(compatible(d))
+      m_dets.push_back(std::move(d));
+}
+
+std::vector<Onnx::Detection::Detection> PoseDetector::detectTile(
+      const Onnx::ModelRole& role, const Onnx::ImageView& src,
+      Onnx::ModelDomain target, int keep_class, Onnx::OnnxRunContext* ctx_override,
+      float score_thr, int x, int y, int tw, int th)
+{
+  const int W = src.w, H = src.h;
+  const int rb = src.rowBytes();
+  const Onnx::ImageView tile{
+      src.data + static_cast<size_t>(y) * rb + static_cast<size_t>(x) * src.channels,
+      tw, th, src.channels, rb};
+  auto td = detectRegion(role, tile, target, keep_class, ctx_override, score_thr);
+  // Tile-normalized -> frame-normalized.
+  const float sx = float(tw) / W, sy = float(th) / H;
+  const float ox = float(x) / W, oy = float(y) / H;
+  for(auto& d : td)
+  {
+    d.xc = ox + d.xc * sx;
+    d.yc = oy + d.yc * sy;
+    d.w *= sx;
+    d.h *= sy;
+    for(auto& kp : d.keypoints)
+      kp = {ox + kp.x * sx, oy + kp.y * sy};
+  }
+  return td;
+}
+
 std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
     const Onnx::ModelRole& role, const Onnx::ImageView& src, Onnx::ModelDomain target,
     int keep_class, Onnx::OnnxRunContext* ctx_override, float score_thr, int tile_budget)
@@ -119,9 +180,11 @@ std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
   const int rows = std::clamp(static_cast<int>(inputs.detector_tiles.value), 1, 4);
   // A YOLOX grid whose input range is still undecided probes it with up to
   // three inferences per pass: only on the whole frame, never per tile.
+  const auto& pixels = ctx_override ? m_landmark_input : m_detector_input;
   if(rows <= 1
      || (role.kind == Onnx::ModelKind::YoloxDetector
-         && m_yolox_range == YoloxRange::Unknown))
+         && role.yolox_input == Onnx::YoloxInput::Unspecified
+         && !pixels.spec && m_yolox_range == YoloxRange::Unknown))
     return dets;
 
   // Detector Tiles: the whole frame finds the large subjects, then overlapping
@@ -132,8 +195,6 @@ std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
   // edge is whole in its neighbour; the duplicates merge below.
   Onnx::Detection::tileGrid(src.w, src.h, rows, m_tiles);
   const int nt = static_cast<int>(m_tiles.size());
-  const int W = src.w, H = src.h;
-  const int rb = src.rowBytes();
   // All tiles, or the next tile_budget of a rolling scan.
   const int n_run = tile_budget > 0 ? std::min(tile_budget, nt) : nt;
   const int first = tile_budget > 0 ? m_tile_cursor % nt : 0;
@@ -142,23 +203,10 @@ std::vector<Onnx::Detection::Detection> PoseDetector::runDetector(
   for(int k = 0; k < n_run; ++k)
   {
     const auto& t = m_tiles[(first + k) % nt];
-    const Onnx::ImageView tile{
-        src.data + static_cast<size_t>(t.y) * rb + static_cast<size_t>(t.x) * src.channels,
-        t.w, t.h, src.channels, rb};
-    auto td = detectRegion(role, tile, target, keep_class, ctx_override, score_thr);
-    // Tile-normalized -> frame-normalized.
-    const float sx = float(t.w) / W, sy = float(t.h) / H;
-    const float ox = float(t.x) / W, oy = float(t.y) / H;
+    auto td = detectTile(role, src, target, keep_class, ctx_override, score_thr,
+                         t.x, t.y, t.w, t.h);
     for(auto& d : td)
-    {
-      d.xc = ox + d.xc * sx;
-      d.yc = oy + d.yc * sy;
-      d.w *= sx;
-      d.h *= sy;
-      for(auto& kp : d.keypoints)
-        kp = {ox + kp.x * sx, oy + kp.y * sy};
       tiled.push_back(std::move(d));
-    }
   }
   // IoU is invariant to the per-axis scaling of normalized coordinates, so the
   // merge runs on them directly. People overlap in crowds: a looser overlap,
@@ -184,6 +232,9 @@ PoseDetector::detectRegion(
     return (score_thr >= 0.f) ? std::max(floor, score_thr) : floor;
   };
 
+  // Standalone detectors run from the Landmark Model socket.
+  const auto& pixels = ctx_override ? m_landmark_input : m_detector_input;
+  ++m_region_calls;
   auto& dctx = *dctx_ptr;
   const auto& spec = dctx.readModelSpec();
   if(spec.inputs.empty() || spec.inputs[0].shape.size() != 4)
@@ -238,7 +289,7 @@ PoseDetector::detectRegion(
     {
       auto t = fusedLetterboxTensor(
           spec.inputs[0], src, model, model, /*center=*/false,
-          normMeanStd(Onnx::TensorLayout::NchwBgr, mean_bgr, std_bgr),
+          pixels.apply(normMeanStd(Onnx::TensorLayout::NchwBgr, mean_bgr, std_bgr)),
           det_storage, lb);
       input_value = std::move(t.value);
       std::swap(det_storage, t.storage);
@@ -252,8 +303,12 @@ PoseDetector::detectRegion(
 
     // -2 (domain default) -> person(0); else the requested class (-1 = all).
     const int keep = (keep_class == -2) ? 0 : keep_class;
+    // Only the expanded box-only budget opts in to weaker small-person
+    // candidates. Do not change crop selection for landmark workflows.
+    const bool dense = inputs.workflow.value == PoseWorkflow::BoxDetection
+                       && inputs.max_instances.value > 16;
     auto dets = Onnx::Detection::decodeEnd2End(
-        std::span<Ort::Value>(outs, n_out), model, keep, useThr(0.3f));
+        std::span<Ort::Value>(outs, n_out), model, keep, useThr(dense ? 0.2f : 0.3f));
     removeLetterbox(dets, lb);
     return dets;
   }
@@ -278,7 +333,7 @@ PoseDetector::detectRegion(
     {
       auto t = fusedLetterboxTensor(
           spec.inputs[0], src, mw, mh, /*center=*/false,
-          normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {range, range, range}),
+          pixels.apply(normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {range, range, range})),
           det_storage, lb);
       input_value = std::move(t.value);
       std::swap(det_storage, t.storage);
@@ -338,7 +393,7 @@ PoseDetector::detectRegion(
     const Onnx::Affine M{float(src.w) / mw, 0.f, 0.f, 0.f, float(src.h) / mh, 0.f};
     Ort::Value input_value{nullptr};
     {
-      auto t = fusedAffineTensor(spec.inputs[0], src, M, mw, mh, ns, det_storage);
+      auto t = fusedAffineTensor(spec.inputs[0], src, M, mw, mh, pixels.apply(ns), det_storage);
       input_value = std::move(t.value);
       std::swap(det_storage, t.storage);
     }
@@ -361,7 +416,7 @@ PoseDetector::detectRegion(
         std::span<Ort::Value>(outs, 1), keep, useThr(0.3f));
   }
 
-  // --- Raw YOLOX COCO grid: BGR no-norm, top-left letterbox, class filter.
+  // --- Raw YOLOX COCO grid: top-left letterbox, class filter.
   // person=0 for body; COCO animals 14..23 for animal pose. ---
   if(role.kind == Onnx::ModelKind::YoloxDetector)
   {
@@ -379,13 +434,22 @@ PoseDetector::detectRegion(
     Onnx::LetterboxInfo lb;
     Ort::Value outs[2]{Ort::Value{nullptr}, Ort::Value{nullptr}};
     const size_t n_out = std::min<size_t>(2, spec.output_names_char.size());
+    // Older YOLOX exports predate the switch to BGR 0..255. On these a
+    // wrong BGR input can still give high scores for *other* classes, so
+    // a max-score probe cannot infer this contract. Do not probe a tagged
+    // graph or write its fixed range into another session's probe state.
+    const bool legacy = pixels.spec ? pixels.mode == PixelInput::RGB_ImageNet
+                                    : role.yolox_input == Onnx::YoloxInput::RgbImageNet;
+    const bool probe = !pixels.spec && role.yolox_input == Onnx::YoloxInput::Unspecified;
     auto run = [&](float range) {
       Ort::Value input_value{nullptr};
       {
         auto t = fusedLetterboxTensor(
             spec.inputs[0], src, mw, mh, /*center=*/false,
-            normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {range, range, range}),
-            det_storage, lb);
+            pixels.apply(legacy ? normMeanStd(Onnx::TensorLayout::NchwRgb,
+                                 {123.675f, 116.28f, 103.53f}, {58.395f, 57.12f, 57.375f})
+                   : normMeanStd(Onnx::TensorLayout::NchwBgr, {0, 0, 0}, {range, range, range})),
+            det_storage, lb, legacy ? 114 : 0);
         input_value = std::move(t.value);
         std::swap(det_storage, t.storage);
       }
@@ -394,8 +458,10 @@ PoseDetector::detectRegion(
         o = Ort::Value{nullptr};
       dctx.infer(spec, ins, std::span<Ort::Value>(outs, n_out));
     };
-    run(m_yolox_range == YoloxRange::Raw ? 1.f : 255.f);
-    if(m_yolox_range == YoloxRange::Unknown)
+    const bool raw = role.yolox_input == Onnx::YoloxInput::BgrRaw
+                     || (probe && m_yolox_range == YoloxRange::Raw);
+    run(raw ? 1.f : 255.f);
+    if(probe && m_yolox_range == YoloxRange::Unknown)
     {
       if(Onnx::Detection::yoloxMaxScore(std::span<Ort::Value>(outs, n_out)) >= 0.01f)
         m_yolox_range = YoloxRange::Unit;
@@ -438,8 +504,8 @@ PoseDetector::detectRegion(
     {
       auto t = fusedLetterboxTensor(
           spec.inputs[0], src, mw, mh, /*center=*/false,
-          normMeanStd(
-              Onnx::TensorLayout::NchwBgr, {104.f, 117.f, 123.f}, {1.f, 1.f, 1.f}),
+          pixels.apply(normMeanStd(
+              Onnx::TensorLayout::NchwBgr, {104.f, 117.f, 123.f}, {1.f, 1.f, 1.f})),
           det_storage, lb);
       input_value = std::move(t.value);
       std::swap(det_storage, t.storage);
@@ -565,7 +631,7 @@ PoseDetector::detectRegion(
     const auto layout
         = role.nhwc ? Onnx::TensorLayout::NhwcRgb : Onnx::TensorLayout::NchwRgb;
     auto t = fusedLetterboxTensor(
-        spec.inputs[0], src, model, model, /*center=*/true, normAB(layout, a, b),
+        spec.inputs[0], src, model, model, /*center=*/true, pixels.apply(normAB(layout, a, b)),
         det_storage, lb);
     input_value = std::move(t.value);
     std::swap(det_storage, t.storage);
@@ -641,7 +707,7 @@ void PoseDetector::runBoxDetection(
   }
 
   const int max_inst
-      = std::clamp(static_cast<int>(inputs.max_instances.value), 1, 16);
+      = instanceBudget(PoseWorkflow::BoxDetection, inputs.max_instances.value);
   if(static_cast<int>(m_dets.size()) > max_inst)
   {
     std::partial_sort(

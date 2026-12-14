@@ -9,8 +9,18 @@ enum class Method
 {
   Off,
   KalmanRTS,
-  RobustPolynomial
+  RobustPolynomial,
+  Linear,
+  Hermite
 };
+enum class Status { Missing, Observed, Predicted, Reconstructed, Held };
+template<typename Point>
+bool usable(const Point& v, double threshold)
+{
+  return detail::finiteValue(v.x) && detail::finiteValue(v.y)
+         && detail::finiteValue(v.z) && detail::finiteValue(v.confidence)
+         && v.confidence > 0.f && v.confidence >= threshold;
+}
 struct Vec
 {
   double x{}, y{}, z{};
@@ -110,6 +120,11 @@ inline Vec kalman(std::span<const Sample> a, int target, double sigma)
            s.xx + 2 * dt * s.xv + dt * dt * s.vv + q * dt * dt * dt / 3,
            s.xv + dt * s.vv + q * dt * dt / 2,
            s.vv + q * dt};
+    if(a[i].w == 0.) // unobserved target: predict only, then smooth backwards
+    {
+      f[i] = h;
+      continue;
+    }
     const Vec delta = a[i].p - h.p;
     const double noise = r / a[i].w;
     const double inv = 1. / (h.xx + noise), kx = h.xx * inv, kv = h.xv * inv;
@@ -134,6 +149,24 @@ inline Vec kalman(std::span<const Sample> a, int target, double sigma)
                + dv * ((s.vv * h.xx - a1 * h.xv) / det);
   }
   return smooth.p;
+}
+
+// Interpolate strictly inside a bracket; bound endpoint slopes to avoid
+// amplifying a short, noisy interval into a large overshoot.
+inline Vec interpolate(std::span<const Sample> a, int right, bool cubic)
+{
+  const auto& l = a[right - 1];
+  const auto& r = a[right];
+  const double dt = r.t - l.t, u = -l.t / dt;
+  const auto d = r.p - l.p;
+  if(!cubic) return l.p + d * u;
+  auto tangent = [&](const Sample& x, const Sample& y) {
+    const Vec v = (y.p-x.p)*(dt/(y.t-x.t));
+    return v*std::min(1., 2.*std::sqrt(d.norm2()/(v.norm2()+1e-16)));
+  };
+  auto v0 = right > 1 ? tangent(a[right-2], l) : d;
+  auto v1 = right+1 < int(a.size()) ? tangent(r, a[right+1]) : d;
+  return l.p+d*(u*u*(3.-2.*u))+v0*(u*(1.-u)*(1.-u))-v1*(u*u*(1.-u));
 }
 
 // A frame ring (not a past-output ring). It holds only fresh, associated
@@ -205,9 +238,12 @@ public:
   }
   // Return actual target timestamp and emit native records, never exceeding
   // the time budget. A target's confidence belongs to that measurement.
-  double emit(double lag, double amount, std::vector<float>& out)
+  double emit(double lag, double amount, std::vector<float>& out,
+              double horizon = 0., double threshold = 0.,
+              std::vector<float>* status = nullptr)
   {
     out.clear();
+    if(status) status->clear();
     if (!count)
       return -1.;
     const double extra = std::clamp(amount - 1., 0., 4.);
@@ -243,6 +279,7 @@ public:
       out.insert(
           out.end(),
           {float(p.id), float(p.screen.size()), float(p.world.size())});
+      if(status) status->insert(status->end(), {float(p.id), float(p.screen.size()), float(p.world.size())});
       for (bool world : {false, true})
       {
         const auto& points = world ? p.world : p.screen;
@@ -259,30 +296,47 @@ public:
           for (int j = lo; j <= hi; ++j)
           {
             const auto& v = (world ? ps[j]->world : ps[j]->screen)[k];
-            if (!detail::finiteValue(v.x) || !detail::finiteValue(v.y)
-                || !detail::finiteValue(v.z)
-                || !detail::finiteValue(v.confidence) || v.confidence <= 0)
-              continue;
+            if(!usable(v, threshold)) continue;
             if (j == target)
               at = n;
             const double c = std::clamp(double(v.confidence), .01, 1.);
             a[n++] = {frame(j).t - tf.t, {v.x, v.y, v.z}, c * c};
           }
-          if (at < 0)
+          const bool gap = at < 0;
+          if(gap)
           {
-            out.insert(out.end(), {0.f, 0.f, 0.f, 0.f});
-            continue;
+            at = 0;
+            while(at < n && a[at].t < 0.) ++at;
+            if(horizon <= 0. || at == 0 || at == n
+               || -a[at-1].t > horizon + 1e-9 || a[at].t > horizon + 1e-9)
+            {
+              out.insert(out.end(), {0.f, 0.f, 0.f, 0.f});
+              if(status) status->push_back(float(Status::Missing));
+              continue;
+            }
+            if(mode == Method::KalmanRTS)
+            {
+              // Room is guaranteed: this pose's target was skipped above.
+              for(int j=n; j>at; --j) a[j] = a[j-1];
+              a[at] = {};
+              ++n;
+            }
           }
           auto window = std::span<const Sample>(a.data(), n);
-          auto xyz = mode == Method::RobustPolynomial
-                         ? polynomial(window, huber, bandwidth, .25 * extra)
-                         : kalman(window, at, sigma);
+          Vec xyz;
+          if(mode == Method::RobustPolynomial)
+            xyz = polynomial(window, huber, bandwidth, .25 * extra);
+          else if(mode == Method::KalmanRTS)
+            xyz = kalman(window, at, sigma);
+          else
+            xyz = gap ? interpolate(window, at, mode == Method::Hermite) : a[at].p;
+          if(status) status->push_back(float(gap ? Status::Reconstructed : Status::Observed));
           out.insert(
               out.end(),
               {float(xyz.x),
                float(xyz.y),
                float(xyz.z),
-               points[k].confidence});
+               detail::finiteValue(points[k].confidence) ? points[k].confidence : 0.f});
         }
       }
     }

@@ -2374,3 +2374,557 @@ TEST_CASE("Heavy presentation smoothing is time-based and leaves feedback alone"
     }
   }
 }
+
+TEST_CASE("Motion rejection survives every association pass", "[pose][gate]")
+{
+  using namespace Onnx::Track;
+  Config cfg;
+  cfg.min_hits = 1;
+  cfg.motion_gate = MotionGate::MaxSpeed;
+  cfg.max_speed = .25f;
+  auto matches = [&](float distance, float score, double interval, int gap = 0) {
+    PoseTracker tracker;
+    cfg.arrival_seconds = 0.;
+    tracker.configure(cfg);
+    Detection d{};
+    d.score = .95f;
+    d.box = {.3f, .5f, .3f, .3f};
+    d.embedding = {1.f, 0.f};
+    tracker.update({d});
+    const int id = tracker.tracks().at(0).id;
+    for(int i = 0; i < gap; ++i) tracker.update({});
+    cfg.arrival_seconds = interval;
+    tracker.configure(cfg);
+    d.box.cx += distance;
+    d.score = score;
+    return tracker.update({d}).at(0) == id;
+  };
+  for(bool recovery : {false, true})
+    for(float radius : {0.f, .75f})
+    {
+      cfg.recover_lost = recovery;
+      cfg.stitch_radius = radius;
+      for(float score : {.35f, .95f})
+      {
+        CHECK_FALSE(matches(.10f, score, 0.)); // previously granted two steps
+        CHECK(matches(.10f, score, 0., 1));
+        CHECK_FALSE(matches(.04f, score, 1. / 120.));
+        CHECK(matches(.04f, score, 1. / 30.));
+        CHECK(matches(.10f, score, 1. / 15.));
+      }
+    }
+  cfg.use_reid = true;
+  CHECK(matches(.18f, .95f, 1. / 30.));
+  cfg.gate_relax_on_reid = false;
+  CHECK_FALSE(matches(.18f, .95f, 1. / 30.));
+  cfg.motion_gate = MotionGate::Mahalanobis;
+  cfg.maha_thresh = .01f;
+  CHECK_FALSE(matches(.10f, .95f, 1. / 30.));
+  CHECK_FALSE(matches(.10f, .35f, 1. / 30.));
+}
+
+TEST_CASE("Joint rejection precedes filtering and survives rigid motion", "[pose][gate]")
+{
+  using namespace Onnx::Track;
+  for(bool smooth : {false, true})
+  {
+    Config cfg;
+    cfg.min_hits = 1;
+    cfg.joint_speed = 6.f;
+    cfg.smooth = smooth;
+    cfg.edges = Onnx::Skel::hand21_bones;
+    PoseTracker tracker;
+    Detection d{};
+    d.box = {.5f, .5f, .35f, .4f};
+    d.score = .95f;
+    d.keypoints.resize(21, {.3f, .5f, .2f, 1.f});
+    d.world = d.keypoints;
+    tracker.configure(cfg);
+    tracker.update({d});
+    cfg.arrival_seconds = 1. / 30.;
+    tracker.configure(cfg);
+    for(auto& p : d.keypoints) p.x += .08f;
+    d.keypoints[4].x = .98f;
+    d.keypoints[4].z = 1.f;
+    d.world[4].x = 1.f;
+    tracker.update({d});
+    REQUIRE(tracker.tracks().size() == 1);
+    const auto& t = tracker.tracks()[0];
+    CHECK(t.kpts_smooth[4].score == 0.f);
+    CHECK(t.kpts_smooth[4].x < .4f);
+    CHECK(t.kpts_smooth[4].z == .2f);
+    CHECK(t.world_smooth[4].score == 0.f);
+    CHECK(t.world_smooth[4].x < .4f);
+    CHECK(t.kpts_smooth[5].score == 1.f);
+    d.keypoints[4] = d.keypoints[5];
+    cfg.arrival_seconds = 2. / 30.;
+    tracker.configure(cfg);
+    tracker.update({d});
+    CHECK(t.kpts_smooth[4].score == 1.f);
+    CHECK(t.kpts_smooth[4].x < .4f);
+  }
+}
+
+TEST_CASE("Dense face motion gate reuses memory and resets after a gap", "[pose][gate]")
+{
+  Onnx::JointGate gate;
+  std::vector<OnnxModels::PoseKeypoint> face(478, {.2f,.2f,0.f,1.f}), world;
+  auto step = [&](double time) { gate.apply(face, world, time, 1.7f, 6.f, {}); };
+  step(0.);
+  AllocCounter::begin(1);
+  for(int i = 1; i <= 24; ++i)
+  {
+    face[7] = {.91f, .2f, 0.f, 1.f};
+    step(i / 120.);
+  }
+  const int allocations = AllocCounter::end();
+  CHECK(allocations == 0);
+  CHECK(face[7].confidence == 1.f); // sustained motion must reacquire
+  face[7].x = .1f;
+  step(.21);
+  CHECK(face[7].confidence == 0.f);
+  face[7] = {.1f, .2f, 0.f, 1.f};
+  step(1.);
+  CHECK(face[7].confidence == 1.f);
+}
+
+TEST_CASE("SimCC support distinguishes a mode from saturation and competing peaks", "[pose][gate]")
+{
+  using namespace Onnx::RTMPose::SimCC;
+  float x[]{0.f, .1f, .6f, .5f, .2f, 0.f, 0.f, 0.f};
+  float y[]{0.f, 0.f, 0.f, .4f, .3f, 0.f, 0.f, 0.f};
+  auto decodeOne = [&] { return decode(x, y, 1, 8, 8, 4, 4, 2.f, true, true).front(); };
+  CHECK(decodeOne().confidence == .4f);
+  x[2] = 4.f;
+  y[3] = 2.f;
+  CHECK(decode(x, y, 1, 8, 8, 4, 4, 2.f, true, true, 4.f).front().confidence == .5f);
+  x[2] = .6f;
+  y[3] = .4f;
+  x[6] = .6f;
+  CHECK(decodeOne().confidence == 0.f);
+  x[6] = 0.f;
+  x[0] = .8f;
+  CHECK(decodeOne().confidence == 0.f);
+  CHECK(decode(x, y, 1, 8, 8, 4, 4, 2.f, true).front().confidence == .4f);
+}
+
+TEST_CASE(
+    "Bilateral matching moves whole distal chains and their world payload",
+    "[pose][gate]")
+{
+  using namespace Onnx;
+  using K = OnnxModels::PoseKeypoint;
+  auto test =
+      [](int count, Symmetry domain, int a, int b, int c, int d, int e, int f)
+  {
+    JointGate gate;
+    std::vector<K> k(count, {.5f, .4f, 0.f, .9f});
+    k[a].x = .34f;
+    k[b].x = .66f;
+    k[c].x = .26f;
+    k[d].x = .74f;
+    k[e].x = .22f;
+    k[f].x = .78f;
+    for (int i = 0; i < count; ++i)
+      k[i].z = float(i);
+    auto world = k;
+    auto step
+        = [&](double t) { gate.apply(k, world, t, 1.f, 20.f, {}, domain); };
+    step(0.);
+    for (auto [l, r] : {std::pair{a, b}, std::pair{c, d}, std::pair{e, f}})
+    {
+      std::swap(k[l], k[r]);
+      std::swap(world[l], world[r]);
+    }
+    AllocCounter::begin(1);
+    step(.033);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+    for (int i : {a, b, c, d, e, f})
+    {
+      CHECK(k[i].z == float(i));
+      CHECK(world[i].z == float(i));
+      CHECK(k[i].confidence > 0.f);
+    }
+    std::swap(k[a], k[b]);
+    std::swap(k[c], k[d]);
+    step(1.); // no assignment across a discontinuity
+    CHECK(k[a].z == float(b));
+  };
+  test(133, Symmetry::Body, 13, 14, 15, 16, 17, 20);
+  test(133, Symmetry::Body, 7, 8, 9, 10, 91, 112);
+  test(33, Symmetry::Body, 25, 26, 27, 28, 31, 32);
+  test(68, Symmetry::Face, 36, 45, 39, 42, 37, 44);
+  test(98, Symmetry::Face, 60, 72, 64, 68, 96, 97);
+}
+
+TEST_CASE(
+    "Chain matching tolerates a missing paw and preserves real crossings",
+    "[pose][gate]")
+{
+  using namespace Onnx;
+  using K = OnnxModels::PoseKeypoint;
+  JointGate gate;
+  std::vector<K> k(17, {.5f, .5f, 0.f, .9f}), world;
+  k[6].x = .35f;
+  k[9].x = .65f;
+  k[7].x = .25f;
+  k[10].x = .75f;
+  auto step = [&](double t)
+  { gate.apply(k, world, t, 1.f, 20.f, {}, Symmetry::Animal); };
+  step(0.);
+  std::swap(k[6], k[9]);
+  std::swap(k[7], k[10]);
+  k[10].confidence = 0.f;
+  step(.033);
+  CHECK(k[6].x < .5f);
+  CHECK(k[7].confidence == 0.f);
+  CHECK(k[10].confidence > 0.f);
+  k[6] = k[9];
+  k[7] = k[10];
+  step(.066);
+  CHECK(k[6].confidence == 0.f);
+  CHECK(k[7].confidence == 0.f);
+  CHECK(k[10].confidence > 0.f);
+  // Gradually move both paws across one another, with elbows still distinct.
+  k[6] = {.35f, .5f, 0.f, .9f};
+  k[7] = {.25f, .5f, 0.f, .9f};
+  step(1.);
+  for (int i = 1; i <= 10; ++i)
+  {
+    k[7].x = .25f + .04f * i;
+    k[10].x = .75f - .04f * i;
+    step(1. + i / 30.);
+    CHECK(k[6].x < k[9].x);
+    CHECK(k[7].confidence > 0.f);
+  }
+  CHECK(k[7].x > k[10].x);
+}
+
+TEST_CASE("Prediction uses elapsed time and never learns its own estimates", "[pose][prediction]")
+{
+  using namespace Onnx::Prediction;
+  using S = Onnx::Temporal::Status;
+  using P = OnnxModels::PoseKeypoint;
+  Bank b;
+  Settings cfg{Mode::Velocity, .5, .1};
+  std::vector<float> geometry, status;
+  std::vector<P> p(1);
+  auto frame = [&](double t, int id, float x, float c) {
+    geometry.clear();
+    status.clear();
+    p[0] = {x, .5f, .25f, c};
+    b.begin(t, cfg);
+    b.add(id, p, p, 1.8, {}, geometry, status);
+    REQUIRE(geometry.size() == 11);
+    REQUIRE(status.size() == 7);
+    CHECK(geometry[0] == id);
+    CHECK(geometry[6] == c);
+    CHECK(geometry[10] == c);
+    CHECK(status[3] == status[5]);
+    CHECK(geometry[3] == geometry[7]);
+  };
+  frame(0., 1, .2f, 1.f);
+  frame(.021, 1, .221f, .5f);
+  frame(.031, 2, .9f, .2f);
+  CHECK(status[3] == float(S::Missing));
+  frame(.034, 1, .97f, .49f);
+  CHECK(status[3] == float(S::Predicted));
+  CHECK(std::abs(geometry[3] - .234f) < 1e-6f);
+  const float support = status[4];
+  frame(.089, 1, std::numeric_limits<float>::quiet_NaN(), 0.f);
+  CHECK(std::abs(geometry[3] - .289f) < 1e-6f);
+  CHECK(status[4] < support);
+  frame(.122, 1, .97f, .2f);
+  CHECK(status[3] == float(S::Missing));
+  CHECK(geometry[3] == 0.f);
+  frame(.128, 1, .76f, 1.f);
+  CHECK(geometry[3] == .76f);
+  frame(.128, 1, .22f, 0.f);
+  CHECK(status[3] == float(S::Missing));
+  frame(.2, 1, .26f, 1.f);
+  p.resize(2);
+  p[0].confidence = 0.f;
+  geometry.clear();
+  status.clear();
+  b.begin(.21, cfg);
+  b.add(1, p, {}, 1., {}, geometry, status);
+  CHECK(status[3] == float(S::Missing));
+  cfg.mode = Mode::Off;
+  b.begin(.22, cfg);
+  geometry.clear();
+  b.add(1, p, {}, 1., {}, geometry, status);
+  CHECK(geometry.empty());
+  CHECK_FALSE(b.current(1));
+}
+
+TEST_CASE("All predictors isolate screen depth and allocate nothing once warm", "[pose][prediction]")
+{
+  using namespace Onnx::Prediction;
+  using P = OnnxModels::PoseKeypoint;
+  for(int m = 1; m <= int(Mode::IMM); ++m)
+  {
+    CAPTURE(m);
+    Bank bank;
+    std::vector<P> p(478, {.31f, .6f, .1f, .8f});
+    std::vector<float> out, status;
+    auto step = [&](int i) {
+      out.clear();
+      status.clear();
+      bank.begin(i / 120., {Mode(m), .3});
+      p[9] = {.31f + i * .002f, .5f, 0.f, i % 6 > 3 ? .01f : .8f};
+      bank.add(3, p, p, 1.6, Onnx::Skel::coco17_bones, out, status);
+      p[9].z = i % 3 ? 1.f : -1.f;
+      bank.add(5, p, {}, 1.6, Onnx::Skel::coco17_bones, out, status);
+    };
+    for(int i = 0; i < 12; ++i) step(i);
+    AllocCounter::begin(1);
+    for(int i = 12; i < 36; ++i) step(i);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+    REQUIRE(bank.current(3));
+    REQUIRE(bank.current(5));
+    const auto& a = bank.current(3)->output[9];
+    const auto& b = bank.current(5)->output[9];
+    CHECK(a.status == (m == int(Mode::Hold) ? Onnx::Temporal::Status::Held : Onnx::Temporal::Status::Predicted));
+    CHECK(std::abs(a.p.x - b.p.x) < 1e-6);
+    CHECK(std::abs(a.p.y - b.p.y) < 1e-6);
+    CHECK(std::all_of(out.begin(), out.end(), Onnx::detail::finiteValue));
+  }
+}
+
+TEST_CASE("Delayed reconstruction requires a bracket and preserves evidence", "[pose][prediction]")
+{
+  using namespace Onnx::Temporal;
+  using P = OnnxModels::PoseKeypoint;
+  for(auto method : {Method::Linear, Method::Hermite, Method::KalmanRTS, Method::RobustPolynomial})
+  {
+    History<P> history;
+    std::vector<float> out, status;
+    std::vector<P> p(1);
+    for(int i = 0; i < 9; ++i)
+    {
+      const bool gap = i >= 5 && i <= 7;
+      p[0] = {gap ? .95f : .2f + .01f * i, .5f, .1f, gap ? .01f : 1.f};
+      history.begin(i / 120., method, 1920, 1080, true);
+      history.add(4, p, p);
+      if(i == 7)
+      {
+        history.emit(.017, .5, out, .1, .3, &status);
+        CHECK(status.at(3) == float(Status::Missing));
+      }
+    }
+    CHECK(history.emit(.025, .5, out, .1, .3, &status) == 5 / 120.);
+    REQUIRE(out.size() == 11);
+    CHECK(status.at(3) == float(Status::Reconstructed));
+    CHECK(status.at(4) == float(Status::Reconstructed));
+    CHECK(std::abs(out[3] - .25f) < .002f);
+    CHECK(std::abs(out[7] - .25f) < .002f);
+    CHECK(out[6] == .01f);
+    history.emit(.025, .5, out, .01, .3, &status);
+    CHECK(status[3] == float(Status::Missing));
+    AllocCounter::begin(1);
+    for(int j = 0; j < 30; ++j) history.emit(.025, .5, out, .1, .3, &status);
+    const int allocations = AllocCounter::end();
+    CHECK(allocations == 0);
+  }
+}
+
+TEST_CASE("Detector deferral and crop retries are bounded", "[pose][gate]")
+{
+  using namespace OnnxModels;
+  CHECK(refreshPeriod(1, 30, .04, false) == 1);
+  CHECK(refreshPeriod(4, 7, .1, false) == 4);
+  CHECK(refreshPeriod(4, 8, .1, false) == 8);
+  CHECK(refreshPeriod(4, 20, .2, false) == 4);
+  CHECK(refreshPeriod(4, 20, -.1, false) == 4);
+  CHECK(refreshPeriod(4, 20, .1, true) == 4);
+  CHECK(refreshPeriod(20, 30, .1, false) == 30);
+  CHECK_FALSE(retryRecentCrop(.03, 0));
+  CHECK(retryRecentCrop(.08, 1));
+  CHECK_FALSE(retryRecentCrop(.12, 2));
+  CHECK_FALSE(retryRecentCrop(.51, 3));
+  CHECK_FALSE(retryRecentCrop(-.01, 1));
+
+  const Onnx::ROI::Rect target{1032, 779, 430, 574, 0};
+  const Onnx::ROI::Rect spectator{721, 850, 178, 237, 0};
+  CHECK(plausibleCrop(target, target, .03f));
+  CHECK(plausibleCrop({1310, 505, 380, 500, 0}, target, .04f));
+  CHECK_FALSE(plausibleCrop(spectator, target, .03f));
+  CHECK_FALSE(plausibleCrop({10, 20, 430, 574, 0}, target, .03f));
+  CHECK(plausibleCrop(spectator, target, .36f)); // let Lock evaluate a return
+  CHECK(plausibleCrop(spectator, {}, .03f));
+  CHECK(plausibleCrop(spectator, target, -.01f));
+}
+
+TEST_CASE("RTMO suppresses replicated skeletons, not overlapping dancers", "[pose][crowd]")
+{
+  using namespace OnnxModels;
+  const float a[]{10.f, 10.f, 110.f, 210.f};
+  const float b[]{-20.f, 15.f, 130.f, 205.f};
+  std::array<float, 51> joints{}, other{};
+  for(int i = 0; i < 17; ++i)
+  {
+    joints[3 * i] = 50.f + i % 2 * 15.f;
+    joints[3 * i + 1] = 30.f + 10.f * i;
+    joints[3 * i + 2] = .8f;
+  }
+  other = joints;
+  auto duplicate = [&] { return rtmoDuplicate(a, joints.data(), b, other.data()); };
+  for(int i = 0; i < 17; ++i)
+    other[3 * i] += 3.f;
+  CHECK(duplicate());
+  // Same boxes and face location, different torso and limbs.
+  for(int i = 5; i < 17; ++i)
+    other[3 * i] += 25.f;
+  CHECK_FALSE(duplicate());
+  for(int i = 5; i < 17; ++i)
+    other[3 * i + 2] = .05f;
+  CHECK_FALSE(duplicate());
+}
+
+TEST_CASE("Crowd motion follows identity and excludes holds and gaps", "[pose][crowd]")
+{
+  using namespace OnnxModels;
+  CrowdSummary stats;
+  std::array<DetectedPose, 3> people{};
+  for(int i = 0; i < 3; ++i)
+  {
+    people[i].box = {.125f + i * .5f, .125f, .25f, .25f};
+    people[i].mean_confidence = .9f;
+    people[i].track_id = i + 1;
+  }
+  std::vector<float> values;
+  stats.update(people, 1., values);
+  REQUIRE(values.size() == 18);
+  CHECK(values[0] == 2.f); // third center offscreen
+  CHECK(values[1] == .5f);
+  CHECK(values[2] == .25f);
+  CHECK(values[3] == .25f);
+  CHECK(values[4] == 0.f);
+  CHECK(values[5] == 0.f);
+  CHECK(values[9] == 1.f);
+  CHECK(values[11] == 1.f);
+  std::swap(people[0], people[1]);
+  people[0].box.x -= .125f;
+  people[1].box.x += .125f;
+  AllocCounter::begin(1);
+  stats.update(people, 1.125, values);
+  const auto allocations = AllocCounter::end();
+  CHECK(allocations == 0);
+  CHECK(values[5] == 2.f);
+  CHECK(values[6] == 0.f); // opposite motion cancels velocity, not speed
+  CHECK(values[8] == 1.f);
+  people[0].mean_confidence = 0.f;
+  people[1].track_id = 99;
+  stats.update(people, 1.25, values);
+  CHECK(values[0] == 1.f);
+  CHECK(values[5] == 0.f);
+  stats.update(people, 3., values);
+  CHECK(values[5] == 0.f);
+  stats.update({}, 3.1, values);
+  CHECK(std::all_of(values.begin(), values.end(), [](float v) { return v == 0.f; }));
+  stats.update(people, 3.2, values);
+  CHECK(values[5] == 0.f);
+}
+
+TEST_CASE("Pose export metadata is scoped to the matching decoder", "[onnx][pose]")
+{
+  using namespace Onnx;
+  auto read = [](ModelKind kind, std::string_view input, std::string_view score,
+                 std::string_view cigpose = {}) {
+    ModelRole role{kind};
+    readPoseMetadata(role, [&](std::string_view key) -> std::string_view {
+      if(key == "score.pose.yolox.input")
+        return input;
+      if(key == "score.pose.simcc.score")
+        return score;
+      if(key == "cigpose_meta")
+        return cigpose;
+      return {};
+    });
+    return role;
+  };
+  const auto grid = ModelKind::YoloxDetector;
+  const auto simcc = ModelKind::SimccPose;
+  CHECK(read(grid, "rgb-imagenet", {}).yolox_input == YoloxInput::RgbImageNet);
+  CHECK(read(grid, "bgr-unit", {}).yolox_input == YoloxInput::BgrUnit);
+  CHECK(read(grid, "bgr-raw", {}).yolox_input == YoloxInput::BgrRaw);
+  CHECK(read(simcc, {}, "peak").peakScores(false));
+  CHECK_FALSE(read(simcc, {}, "logit").peakScores(true));
+  CHECK(read(simcc, {}, "logit", "{}").peakScores(false));
+  CHECK_FALSE(read(grid, {}, "peak", "{}").peakScores(false));
+  CHECK(read(simcc, "rgb-imagenet", {}).yolox_input == YoloxInput::Unspecified);
+  CHECK(read(grid, {}, {}).yolox_input == YoloxInput::Unspecified);
+  CHECK(read(grid, "unknown", {}).yolox_input == YoloxInput::Unspecified);
+  for(bool toggle : {false, true})
+  {
+    CHECK(read(simcc, {}, {}).peakScores(toggle) == toggle);
+    CHECK(read(simcc, {}, "unknown").peakScores(toggle) == toggle);
+  }
+}
+
+TEST_CASE("Pose image input overrides preserve packing and use tensor channel order", "[pose][pixels]")
+{
+  using namespace OnnxModels;
+  using enum PixelInput;
+  using enum Onnx::TensorLayout;
+  PixelOverride pixels;
+  const NormSpec automatic = normMeanStd(NchwBgr, {3, 5, 7}, {1, 2, 4});
+  CHECK(pixels.apply(automatic) == automatic);
+  constexpr uint8_t rgba[]{10, 40, 90, 255, 20, 50, 100, 255};
+  const Onnx::ImageView image{rgba, 2, 1, 4, 8};
+  for(bool interleaved : {false, true})
+  {
+    for(auto mode : {RGB_0_1, RGB_0_255, RGB_Minus1_1, RGB_ImageNet, BGR_0_1,
+                     BGR_0_255, BGR_Minus1_1, BGR_ImageNet, RGB_Custom, BGR_Custom})
+    {
+      CAPTURE(interleaved, int(mode));
+      pixels.update(mode, "2 4 6 1 2 4");
+      const auto ns = pixels.apply({interleaved ? NhwcRgb : NchwRgb});
+      const bool bgr = (mode >= BGR_0_1 && mode <= BGR_ImageNet) || mode == BGR_Custom;
+      CHECK(Onnx::interleaved(ns.layout) == interleaved);
+      float crop[6]{}, box[6]{};
+      Onnx::sampleAffineToTensor(ns.layout, image, {1, 0, 0, 0, 1, 0}, 2, 1,
+                                 ns.mean.data(), ns.invstd.data(), crop);
+      Onnx::letterboxToTensor(ns.layout, image, 2, 1, false, 0, ns.mean.data(),
+                              ns.invstd.data(), box);
+      for(int x = 0; x < 2; ++x)
+        for(int c = 0; c < 3; ++c)
+        {
+          const int k = bgr ? 2 - c : c;
+          const int i = interleaved ? 3 * x + c : 2 * c + x;
+          const float p = rgba[4 * x + k];
+          float expected = p;
+          if(mode == RGB_0_1 || mode == BGR_0_1)
+            expected = p / 255.f;
+          if(mode == RGB_Minus1_1 || mode == BGR_Minus1_1)
+            expected = 2.f * p / 255.f - 1.f;
+          if(mode == RGB_ImageNet || mode == BGR_ImageNet)
+          {
+            constexpr float mean[]{.485f, .456f, .406f}, sd[]{.229f, .224f, .225f};
+            expected = (p / 255.f - mean[k]) / sd[k];
+          }
+          if(mode == RGB_Custom || mode == BGR_Custom)
+            expected = (p - 2 * (c + 1)) / (1 << c);
+          CHECK(std::abs(crop[i] - expected) < 1.e-5f);
+          CHECK(std::abs(box[i] - expected) < 1.e-5f);
+        }
+    }
+  }
+  for(auto invalid : {"", "1 2 3", "1 2 3 4 5 0", "1 2 3 -1 1 1", "1 2 3 4 5 6 7",
+                      "1 2 3 4 5 6abc", "1 2 nan 4 5 6", "1 2 3 4 5 inf"})
+  {
+    pixels.update(BGR_Custom, invalid);
+    CHECK(pixels.apply(automatic) == automatic);
+  }
+  CHECK(pixels.update(BGR_Custom, " 1  2 3 4 5 6 "));
+  CHECK_FALSE(pixels.update(BGR_Custom, "1 2 3 4 5 6"));
+  CHECK(pixels.update(Auto, {}));
+  CHECK(pixels.apply(automatic) == automatic);
+  AllocCounter::begin(1);
+  for(int i = 0; i < 64; ++i)
+    pixels.update(RGB_Custom, "123.675 116.28 103.53 58.395 57.12 57.375");
+  const auto allocated = AllocCounter::end();
+  CHECK(allocated == 0);
+}
