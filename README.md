@@ -7,7 +7,16 @@ A new and wonderful [ossia score](https://ossia.io) add-on
 library, including for the tokenizer extension; it does not download another
 runtime or require the official archive's directory layout. If either dependency
 is missing, the addon is not built. Without this option, the addon downloads the
-platform's prebuilt ONNX Runtime package.
+platform's prebuilt ONNX Runtime package. Native downloads use SHA256-pinned
+NuGet packages; see [onnxruntime.cmake](cmake/onnxruntime.cmake).
+
+The tokenizer submodule uses the **ossia/onnxruntime-extensions** fork, not
+Microsoft's upstream repository. If an old checkout reports `not our ref`,
+check the submodule URL against `.gitmodules`. In a single checkout, run
+`git submodule sync -- 3rdparty/onnxruntime-extensions` followed by
+`git submodule update --init --recursive -- 3rdparty/onnxruntime-extensions`.
+Linked worktrees can share the parent repository's submodule URL; check the
+other worktrees before changing that shared configuration.
 
 `SCORE_ONNX_ENABLE_EXTENSIONS` defaults to `ON` on native builds and preserves the
 QwenLLM and FastVLM objects. The extension's `token_api_only` preset requires
