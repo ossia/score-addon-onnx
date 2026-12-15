@@ -2,7 +2,12 @@
 #include <Onnx/helpers/ImageOps.hpp>
 #include <Onnx/helpers/compat/safe_math.hpp>
 
+#if __has_include(<halp/from_chars.hpp>)
 #include <halp/from_chars.hpp>
+#else
+// Released score SDKs supply their own Avendish, predating halp::from_chars.
+#include <boost/charconv/detail/fast_float/fast_float.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -67,7 +72,12 @@ inline std::optional<NormSpec> customNorm(
       return {};
     const char* first = token.data();
     const char* last = first + token.size();
+#if __has_include(<halp/from_chars.hpp>)
     const auto [end, err] = halp::from_chars(first, last, x);
+#else
+    // The local scratch array is discarded on any error, including range errors.
+    const auto [end, err] = boost::charconv::detail::fast_float::from_chars(first, last, x);
+#endif
     if(err != std::errc{} || end != last)
       return {};
     if(ossia::safe_isnan(x) || ossia::safe_isinf(x))
