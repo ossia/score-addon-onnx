@@ -2915,7 +2915,7 @@ TEST_CASE("Pose image input overrides preserve packing and use tensor channel or
   for(auto invalid : {"", "1 2 3", "1 2 3 4 5 0", "1 2 3 -1 1 1", "1 2 3 4 5 6 7",
                       "1 2 3 4 5 6abc", "1 2 nan 4 5 6", "1 2 3 4 5 inf", "1 2 3 4 5 1e",
                       "1 2 3 4 5 +1", "1 2 3 4 5 1,5", "1 2 3 4 5 1e40", "1e-50 2 3 4 5 6",
-                      "1 2 -nan 4 5 6", "0x1 2 3 4 5 6"})
+                      "1e-999 2 3 4 5 6", "1 2 -nan 4 5 6", "0x1 2 3 4 5 6"})
   {
     pixels.update(BGR_Custom, invalid);
     CHECK(pixels.apply(automatic) == automatic);

@@ -53,10 +53,10 @@ if(NOT Avendish_FOUND)
   FetchContent_Declare(
     Avendish
     GIT_REPOSITORY "https://github.com/celtera/avendish"
-    # avendish master: provides avnd_addon_package + avnd_create_{max_addon,
+    # Provides halp/from_chars.hpp, avnd_addon_package + avnd_create_{max_addon,
     # touchdesigner,godot}_package used below to bundle libonnxruntime into the
     # standalone packages.
-    GIT_TAG 558744dcd18657163a1d6955ed9992188e00e8ad)
+    GIT_TAG 13224fd23564ca46265efedd0c2684e3edccb720)
   FetchContent_Populate(Avendish)
   list(APPEND CMAKE_PREFIX_PATH "${avendish_SOURCE_DIR}")
   find_package(Avendish REQUIRED)
