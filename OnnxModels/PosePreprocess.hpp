@@ -2,22 +2,13 @@
 #include <Onnx/helpers/ImageOps.hpp>
 #include <Onnx/helpers/compat/safe_math.hpp>
 
+#include <halp/from_chars.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
 #include <string_view>
-#include <version>
-
-// libc++ can have integral from_chars but no usable floating-point overload
-// (FreeBSD and Apple deployment targets before macOS 26).
-#if defined(__cpp_lib_to_chars)
-#include <charconv>
-#else
-#include <boost/spirit/home/x3/core/parse.hpp>
-#include <boost/spirit/home/x3/numeric/real.hpp>
-#include <limits>
-#endif
 
 namespace OnnxModels
 {
@@ -76,23 +67,9 @@ inline std::optional<NormSpec> customNorm(
       return {};
     const char* first = token.data();
     const char* last = first + token.size();
-#if defined(__cpp_lib_to_chars)
-    const auto [end, err] = std::from_chars(first, last, x);
+    const auto [end, err] = halp::from_chars(first, last, x);
     if(err != std::errc{} || end != last)
       return {};
-#else
-    // Parse the bounded view without a temporary string or the host's locale.
-    // Accumulate in double before rounding to float, particularly for mean/std.
-    namespace x3 = boost::spirit::x3;
-    double value{};
-    if(!x3::parse(first, last, x3::double_, value) || first != last
-       || ossia::safe_isnan(value)
-       || std::abs(value) > std::numeric_limits<float>::max())
-      return {};
-    x = static_cast<float>(value);
-    if(value != 0. && x == 0.f)
-      return {};
-#endif
     if(ossia::safe_isnan(x) || ossia::safe_isinf(x))
       return {};
     text.remove_prefix(token.size());
