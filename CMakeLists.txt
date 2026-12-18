@@ -924,6 +924,29 @@ if(SCORE_ONNX_PROFILE)
   target_compile_definitions(score_onnx_imageops PRIVATE ONNX_PROFILE)
 endif()
 
+# Max externals on Windows: jitlib.lib exports its own `round`, and avendish lists
+# it among the target's libraries, which MSVC searches before the default ones, so
+# round() binds to Jitter's export. RapidLib's kNN then calls roundf(), which the
+# static UCRT keeps in the same member as round, and the link fails (traced with
+# /VERBOSE):
+#   Found roundf  Referenced in rapidlib.lib(knnClassification.obj)  Loaded libucrt.lib(round.obj)
+#   libucrt.lib(round.obj) : error LNK2005: round already defined in jitlib.lib(jitlib.dll)
+# Reordering the libraries does not survive the Visual Studio generator, so give
+# the Max targets their own roundf (cmake/max_msvc_roundf.cpp): the linker prefers
+# a definition from the target's objects, and libucrt's round.obj is never loaded.
+if(MSVC AND NOT AVND_ADDON_SCORE)
+  get_property(_onnx_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+  set(_onnx_max_fixed "")
+  foreach(_t IN LISTS _onnx_targets)
+    get_target_property(_ty "${_t}" TYPE)
+    if(_t MATCHES "_max$" AND _ty STREQUAL "MODULE_LIBRARY")
+      target_sources("${_t}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/max_msvc_roundf.cpp")
+      list(APPEND _onnx_max_fixed "${_t}")
+    endif()
+  endforeach()
+  message(STATUS "onnx: Max externals given their own roundf: ${_onnx_max_fixed}")
+endif()
+
 # Standalone distributable packages. Bundle the prebuilt libonnxruntime into the
 # Max / TouchDesigner / Godot packages so every object can dlopen it from beside
 # its own plugin module at runtime (Max support/, TD Plugins/, Godot
