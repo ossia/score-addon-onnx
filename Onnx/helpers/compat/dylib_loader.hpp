@@ -28,6 +28,7 @@
 // not inside the get_exe_folder() body -- so use the system header instead.
 #include <mach-o/dyld.h>
 #endif
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -39,39 +40,91 @@ namespace ossia
 class dylib_loader
 {
 #ifdef _WIN32
+  // Paths are UTF-8 here (see get_module_folder): Windows APIs take them as UTF-16,
+  // so a plugin installed under a non-ASCII folder still loads.
+  static std::wstring widen(std::string_view s)
+  {
+    if(s.empty())
+      return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+  }
+
+  static std::wstring path_variable()
+  {
+    std::wstring v;
+    if(const DWORD n = GetEnvironmentVariableW(L"PATH", nullptr, 0); n > 0)
+    {
+      v.resize(n);
+      v.resize(GetEnvironmentVariableW(L"PATH", v.data(), n));
+    }
+    return v;
+  }
+
+  static bool same_folder(const std::wstring& a, const std::wstring& b)
+  {
+    return CompareStringOrdinal(a.data(), (int)a.size(), b.data(), (int)b.size(), TRUE)
+           == CSTR_EQUAL;
+  }
+
+  // The executable's own folder is searched first already: nothing to add for it.
+  static bool is_executable_folder(const std::wstring& folder)
+  {
+    std::wstring exe(32768, L'\0');
+    exe.resize(GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size()));
+    const auto slash = exe.find_last_of(L"\\/");
+    return slash != std::wstring::npos && same_folder(exe.substr(0, slash), folder);
+  }
+
+  static bool path_variable_contains(const std::wstring& path, const std::wstring& folder)
+  {
+    std::size_t start = 0;
+    while(start <= path.size())
+    {
+      const auto end = std::min(path.find(L';', start), path.size());
+      if(same_folder(path.substr(start, end - start), folder))
+        return true;
+      start = end + 1;
+    }
+    return false;
+  }
+
   // A full path is a runtime shipped beside a Max / TouchDesigner plugin, in a host
-  // whose own folder is the one Windows searches. LoadLibraryA(path) alone does not
+  // whose own folder is the one Windows searches. LoadLibrary(path) alone does not
   // look next to that DLL for the DLLs it imports (with the CUDA execution provider:
   // cuBLAS, cuFFT, cuDNN), hence LOAD_WITH_ALTERED_SEARCH_PATH; and libraries loaded
   // later by name -- cuDNN's dispatcher loads cudnn_graph64_9.dll and its engines on
   // first use -- only use the process search path, hence the folder in front of PATH.
+  // PATH is left alone when the folder is the executable's (already searched first,
+  // and child processes would inherit the change), or already in it.
   static void* load_windows(const char* const so)
   {
-    std::string path{so};
-    const auto slash = path.find_last_of("\\/");
-    if(slash == std::string::npos)
-      return (void*)LoadLibraryA(so);
+    std::wstring path = widen(so);
+    const auto slash = path.find_last_of(L"\\/");
+    if(slash == std::wstring::npos)
+      return (void*)LoadLibraryW(path.c_str());
     for(auto& c : path)
-      if(c == '/')
-        c = '\\';
-    if(GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+      if(c == L'/')
+        c = L'\\';
+    if(GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES)
       return nullptr;
 
-    const std::string folder = path.substr(0, slash);
-    std::string previous;
-    if(const DWORD n = GetEnvironmentVariableA("PATH", nullptr, 0); n > 0)
-    {
-      previous.resize(n);
-      previous.resize(GetEnvironmentVariableA("PATH", previous.data(), n));
-    }
-    const bool add = (";" + previous + ";").find(";" + folder + ";") == std::string::npos;
+    const std::wstring folder = path.substr(0, slash);
+    const std::wstring previous = path_variable();
+    const bool add = !is_executable_folder(folder) && !path_variable_contains(previous, folder);
     if(add)
-      SetEnvironmentVariableA(
-          "PATH", (previous.empty() ? folder : folder + ";" + previous).c_str());
+      SetEnvironmentVariableW(
+          L"PATH", (previous.empty() ? folder : folder + L";" + previous).c_str());
 
-    void* const h = (void*)LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    void* const h = (void*)LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if(!h && add)
-      SetEnvironmentVariableA("PATH", previous.c_str());
+    {
+      const DWORD err = GetLastError();
+      SetEnvironmentVariableW(L"PATH", previous.c_str());
+      SetLastError(err);
+    }
     return h;
   }
 #endif
@@ -152,6 +205,18 @@ private:
   void* impl{};
 };
 
+#ifdef _WIN32
+inline std::string detail_utf8(const std::wstring& w)
+{
+  if(w.empty())
+    return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+  std::string s(n, '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
+  return s;
+}
+#endif
+
 // ossia::get_exe_folder() — the directory of the running executable. ossia's
 // real implementation lives in libossia's .cpp; the standalone back-ends only
 // need it to probe a handful of relative paths next to the binary, so provide
@@ -160,9 +225,10 @@ inline std::string get_exe_folder()
 {
   std::string path;
 #if defined(_WIN32)
-  char buf[32768];
-  DWORD n = GetModuleFileNameA(nullptr, buf, sizeof(buf));
-  path.assign(buf, n);
+  // UTF-8, as dylib_loader expects.
+  std::wstring buf(32768, L'\0');
+  buf.resize(GetModuleFileNameW(nullptr, buf.data(), (DWORD)buf.size()));
+  path = detail_utf8(buf);
 #elif defined(__APPLE__)
   char buf[16384];
   uint32_t size = sizeof(buf);
@@ -206,9 +272,8 @@ inline std::string get_module_folder()
          reinterpret_cast<LPCWSTR>(&get_module_folder), &hm)
      != 0)
   {
-#if OSSIA_ONNX_HAS_REAL_OSSIA
-    // UTF-8, as libossia's dylib_loader and get_exe_folder() use: the ANSI code
-    // page cannot spell most non-ASCII folder names.
+    // UTF-8, as both libossia's dylib_loader and the vendored one above take:
+    // the ANSI code page cannot spell most non-ASCII folder names.
     std::wstring buf(32768, L'\0');
     buf.resize(GetModuleFileNameW(hm, buf.data(), (DWORD)buf.size()));
     if(!buf.empty())
@@ -219,12 +284,6 @@ inline std::string get_module_folder()
       WideCharToMultiByte(
           CP_UTF8, 0, buf.data(), (int)buf.size(), path.data(), n, nullptr, nullptr);
     }
-#else
-    // The vendored dylib_loader above still takes ANSI paths (LoadLibraryA).
-    char buf[32768];
-    DWORD n = GetModuleFileNameA(hm, buf, sizeof(buf));
-    path.assign(buf, n);
-#endif
   }
 #else
   Dl_info info{};
