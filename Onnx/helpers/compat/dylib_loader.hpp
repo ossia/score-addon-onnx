@@ -38,11 +38,49 @@ namespace ossia
 {
 class dylib_loader
 {
+#ifdef _WIN32
+  // A full path is a runtime shipped beside a Max / TouchDesigner plugin, in a host
+  // whose own folder is the one Windows searches. LoadLibraryA(path) alone does not
+  // look next to that DLL for the DLLs it imports (with the CUDA execution provider:
+  // cuBLAS, cuFFT, cuDNN), hence LOAD_WITH_ALTERED_SEARCH_PATH; and libraries loaded
+  // later by name -- cuDNN's dispatcher loads cudnn_graph64_9.dll and its engines on
+  // first use -- only use the process search path, hence the folder in front of PATH.
+  static void* load_windows(const char* const so)
+  {
+    std::string path{so};
+    const auto slash = path.find_last_of("\\/");
+    if(slash == std::string::npos)
+      return (void*)LoadLibraryA(so);
+    for(auto& c : path)
+      if(c == '/')
+        c = '\\';
+    if(GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES)
+      return nullptr;
+
+    const std::string folder = path.substr(0, slash);
+    std::string previous;
+    if(const DWORD n = GetEnvironmentVariableA("PATH", nullptr, 0); n > 0)
+    {
+      previous.resize(n);
+      previous.resize(GetEnvironmentVariableA("PATH", previous.data(), n));
+    }
+    const bool add = (";" + previous + ";").find(";" + folder + ";") == std::string::npos;
+    if(add)
+      SetEnvironmentVariableA(
+          "PATH", (previous.empty() ? folder : folder + ";" + previous).c_str());
+
+    void* const h = (void*)LoadLibraryExA(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if(!h && add)
+      SetEnvironmentVariableA("PATH", previous.c_str());
+    return h;
+  }
+#endif
+
 public:
   explicit dylib_loader(const char* const so)
   {
 #ifdef _WIN32
-    impl = (void*)LoadLibraryA(so);
+    impl = load_windows(so);
 #else
     impl = dlopen(so, RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
 #endif
@@ -60,7 +98,7 @@ public:
     for(const auto so : sos)
     {
 #ifdef _WIN32
-      impl = (void*)LoadLibraryA(so.data());
+      impl = load_windows(std::string(so).c_str());
 #else
       impl = dlopen(so.data(), RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
 #endif
