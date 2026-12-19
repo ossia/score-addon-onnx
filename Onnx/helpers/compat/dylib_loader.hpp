@@ -162,15 +162,31 @@ inline std::string get_module_folder()
   std::string path;
 #if defined(_WIN32)
   HMODULE hm = nullptr;
-  if(GetModuleHandleExA(
+  if(GetModuleHandleExW(
          GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
              | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-         reinterpret_cast<LPCSTR>(&get_module_folder), &hm)
+         reinterpret_cast<LPCWSTR>(&get_module_folder), &hm)
      != 0)
   {
+#if OSSIA_ONNX_HAS_REAL_OSSIA
+    // UTF-8, as libossia's dylib_loader and get_exe_folder() use: the ANSI code
+    // page cannot spell most non-ASCII folder names.
+    std::wstring buf(32768, L'\0');
+    buf.resize(GetModuleFileNameW(hm, buf.data(), (DWORD)buf.size()));
+    if(!buf.empty())
+    {
+      const int n = WideCharToMultiByte(
+          CP_UTF8, 0, buf.data(), (int)buf.size(), nullptr, 0, nullptr, nullptr);
+      path.resize(n);
+      WideCharToMultiByte(
+          CP_UTF8, 0, buf.data(), (int)buf.size(), path.data(), n, nullptr, nullptr);
+    }
+#else
+    // The vendored dylib_loader above still takes ANSI paths (LoadLibraryA).
     char buf[32768];
     DWORD n = GetModuleFileNameA(hm, buf, sizeof(buf));
     path.assign(buf, n);
+#endif
   }
 #else
   Dl_info info{};
